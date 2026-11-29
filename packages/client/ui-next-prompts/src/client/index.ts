@@ -16,7 +16,7 @@ const de: typeof en = { label: 'Vorschläge zum Fortfahren', error: 'Vorschläge
 const ru: typeof en = { label: 'Следующие запросы', error: 'Предложения недоступны. Можно продолжить ввод.' }
 const pt: typeof en = { label: 'Sugestões para continuar', error: 'Sugestões indisponíveis. Você pode continuar digitando.' }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap { nextPrompts: keyof typeof en }
 }
 

@@ -8,15 +8,15 @@ import { PixelWhale } from './home-whale/PixelWhale.tsx'
 import { OfficialBrandMark, OfficialBrandName } from './Brand.tsx'
 import { de, en, es, fr, ja, pt, ru, zh, type BrandKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Tapgo product name in official client brand slots. */
     'brand-official': BrandKey
   }
 }
 
-/** Required service: the UI slot registry. */
-export const inject = ['slots', 'locale']
+/** Required services: the UI slot registry, locale dictionaries for Tapgo naming, and `theme` for the whale background. */
+export const inject = ['slots', 'locale', 'theme']
 
 /**
  * Fill the sidebar and conversation brand slots in the bundled client and frame the blank home with the whale decoration.

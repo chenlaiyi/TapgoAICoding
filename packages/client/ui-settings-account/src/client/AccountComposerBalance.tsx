@@ -1,6 +1,6 @@
 /** Available selected-provider funds beside the composer's model selector. */
 import { Big } from 'big.js'
-import type { HostObservable, InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable, InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { LlmBalance } from '@deepseek-ai/dsh-llm/types'
 import { formatBalance } from './formatBalance.ts'
 import css from './AccountComposerBalance.module.css'

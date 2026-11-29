@@ -1,6 +1,13 @@
 # 点点够终端 Desktop 升级记录
 
-本项目最初以 DeepSeek Harness `0.1.7-rc.2` 源码取代旧版 SwiftUI 与 Codex app-server 实现，现已将源码更新至上游预览版 `0.2.3-alpha.2`（[发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.2)）。应用沿用 `com.tapgo.aicoding`，公开版本及安装包以 [GitHub Releases](https://github.com/chenlaiyi/TapgoAICoding/releases) 为准；旧版源码保留在 Git 标签 `v0.5.319`。
+本项目最初以 DeepSeek Harness `0.1.7-rc.2` 源码取代旧版 SwiftUI 与 Codex app-server 实现，现已将源码更新至上游预览版 `0.2.3-alpha.3`（[发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.3)）。应用沿用 `com.tapgo.aicoding`，公开版本及安装包以 [GitHub Releases](https://github.com/chenlaiyi/TapgoAICoding/releases) 为准；旧版源码保留在 Git 标签 `v0.5.319`。
+
+## 上游 0.2.3-alpha.3
+
+- 引入实验性 DeepSeek 云端语音识别（`@deepseek-ai/dsh-experimental-voice-input-bundle`）与云端语音朗读（`@deepseek-ai/dsh-read-aloud-bundle`），iOS 配套应用同步接入 `speech/*` 与 `readAloud/*` 远程接口。
+- 引入实验性 IM 自动化插件（`@deepseek-ai/dsh-im-bundle`，支持飞书/Lark 与 QQ）以及连接器标签页（`@deepseek-ai/dsh-client-ui-connectors`），可在桌面端与 iOS 插件管理中查看和启停。
+- 可续接子智能体（continuable subagent）支持在对话中切换模型、携带图片附件与统一的发送/停止操作，iOS 端同步支持直接进入子智能体完整交互会话。
+- 更新桌面端共享纹理帧转发、更新渠道解锁与组合式 Native/PTC 工具注册表，保留 Tapgo 手机配对、局域网/中继接入、Live Activity 推送与 DeepSeek API Key 余额查询。
 
 ## 上游 0.2.3-alpha.2
 

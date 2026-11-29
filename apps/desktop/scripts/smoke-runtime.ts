@@ -48,9 +48,10 @@ export async function smokeDesktopRuntime(
     npm_config_userconfig: join(home, 'npmrc'), npm_config_globalconfig: join(home, 'npmrc'),
     npm_config_store_dir: join(home, 'store'), npm_config_enable_global_virtual_store: 'false',
   }
-  const host = new DesktopHostProcess(node, root, profile, undefined, hostEnvironment,
-    undefined, join(resourcesRuntime, 'primary-runtime'),
-    { pnpm: join(resourcesRuntime, 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'), nodeBin: join(resourcesRuntime, 'bin') })
+  const host = new DesktopHostProcess(node, root, profile, {
+    environment: hostEnvironment, primaryRuntime: join(resourcesRuntime, 'primary-runtime'),
+    packageManager: { pnpm: join(resourcesRuntime, 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'), nodeBin: join(resourcesRuntime, 'bin') },
+  })
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     writeFileSync(join(home, 'npmrc'), '')
@@ -108,11 +109,11 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/desktop-smoke-cua',
     handler(_request, response) {
       const ready = ctx.computerUse.providerName === 'cua-driver-native'
-        && ctx.tools.schemas().some(tool => tool.name === 'cua_driver_native__get_window_state')
+        && ctx.tools.getAll().some(tool => tool.name === 'cua_driver_native__get_window_state')
       response.statusCode = ready ? 200 : 500
       response.end(ready ? 'cua driver ready' : JSON.stringify({
         provider: ctx.computerUse?.providerName,
-        tools: ctx.tools?.schemas().filter(tool => tool.name.includes('cua')).map(tool => tool.name),
+        tools: ctx.tools?.getAll().filter(tool => tool.name.includes('cua')).map(tool => tool.name),
       }))
     } }))
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/desktop-smoke-install',

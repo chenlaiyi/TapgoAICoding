@@ -1,6 +1,6 @@
 /** Desktop computer name shown by new mobile pairing links. */
 import { useEffect, useState, type FormEvent } from 'react'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { DesktopComputerNameBridge } from '../types.ts'
 import css from './ComputerNameRow.module.css'
 

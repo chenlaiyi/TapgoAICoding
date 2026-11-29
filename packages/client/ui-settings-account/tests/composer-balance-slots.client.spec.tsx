@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 /** Selected-provider funds rendered through the production Session slots and selector hook. */
 import { afterEach, expect, onTestFinished, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { ok } from '@deepseek-ai/dsh-remote-mock'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
-import type { PropsRenderSlots, SessionProviderComponent } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots, SessionProviderComponent } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 const it = createClientTest({ roster: webApp })
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks() })
@@ -82,7 +82,9 @@ it.for(['deepseek-account', 'deepseek-official'])('renders provider funds throug
     {renderSlot('conversation.input.right', {})}
     {renderSlot('conversation.input.model', { locked: false })}
   </SessionProvider>)
-  const view = render(client.ctx.slots.renderSlot('root', {}))
+  const host = document.createElement('div')
+  document.body.append(host)
+  const unmount = client.ctx.uiRenderer.mount(host)
   try {
     const choose = async (group: string): Promise<void> => {
       fireEvent.click(screen.getByRole('button', { name: 'Select model, current Flash' }))
@@ -106,7 +108,8 @@ it.for(['deepseek-account', 'deepseek-official'])('renders provider funds throug
     expect(screen.getByLabelText('Balance ¥12.34')).toBeTruthy()
     expect(screen.queryByLabelText('Balance ¥99.00')).toBeNull()
   } finally {
-    view.unmount()
+    unmount()
+    host.remove()
     unregister()
   }
 })

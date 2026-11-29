@@ -1,4 +1,4 @@
-import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 /** Render the Tapgo icon in sidebar and conversation brand slots. */
 export function OfficialBrandMark({ size, className }: { size: number; className?: string | undefined }) {

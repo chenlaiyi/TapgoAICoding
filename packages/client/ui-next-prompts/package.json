@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-next-prompts",
   "description": "Draft-only next prompt recommendations below completed replies",
-  "version": "0.2.3-alpha.2",
+  "version": "0.2.3-alpha.3",
   "publishConfig": {
     "access": "public"
   },
@@ -58,7 +58,8 @@
     "@deepseek-ai/dsh-session": "workspace:*",
     "@deepseek-ai/dsh-session-projection": "workspace:*",
     "@deepseek-ai/dsh-llm": "workspace:*",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "@deepseek-ai/dsh-client-test-runtime": "workspace:*",
     "@deepseek-ai/dsh-next-prompts": "workspace:*"
   },

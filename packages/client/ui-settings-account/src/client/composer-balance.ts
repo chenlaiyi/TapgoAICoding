@@ -1,6 +1,6 @@
 /** Session-owned balance projection for the composer's selected provider. */
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type { LlmBalance } from '@deepseek-ai/dsh-llm/types'
 import type { AccountSnapshot } from './AccountSection.tsx'

@@ -15,8 +15,8 @@
   en: 127ea90553cb6af7
   zh: 7b1c5aec8558c684
 /desktop/application-overview:
-  en: 75119489e36f5521
-  zh: 28c049fbc8a70e41
+  en: 7a99646d2f8fa5f1
+  zh: b02356e6ecfaf4c7
 /desktop/terminal-command:
   en: 988bf8bb84cf7c9a
   zh: 28cefc949c7f52ce
@@ -27,14 +27,14 @@
   en: 0a3de2573c3028cd
   zh: 23da037a0f65ae5b
 /desktop/key-technical-decisions/bundled-workspace-dependencies:
-  en: 6754a54650f69c80
-  zh: 01fd94e617d46042
+  en: 637bcf97b248f501
+  zh: a8b353bc43fffd4a
 /desktop/bundled-command-runtime:
   en: 372297005b57a08b
   zh: 074a635ac17e4362
 /desktop/installation-ownership:
-  en: 3d3b0e92079a4ef7
-  zh: 4ab572bf57f4c55c
+  en: b9eff63ca25bb96d
+  zh: 50feb6af9cb8c54d
 /desktop/installation-ownership/runtime-and-plugin-activation:
   en: 0fb69448047873f3
   zh: e7bcc338a999204e
@@ -42,8 +42,8 @@
   en: 98cf848762482d48
   zh: 74f9100a39ec8c2f
 /desktop/develop:
-  en: 1e42e6bea0915359
-  zh: 3e1b838e95cd6914
+  en: 745b7eaf760bcb49
+  zh: 57556dc40f6bd2ea
 /desktop/develop/startup-onboarding:
   en: c726ce9e01de8146
   zh: f92c521c97809ac5
@@ -57,17 +57,17 @@
   en: 80f8f18b571864b6
   zh: 45af1d593b7e1b64
 /desktop/updates:
-  en: 78e4b916b16e81e6
-  zh: 111ffb5c3ebbba4c
+  en: e786e4a253786978
+  zh: 127352984ada8236
 /desktop/updates/local-desktop-settings:
-  en: dbe57394894b7368
-  zh: a3bb788c2ce631a4
+  en: 6782695647f032fa
+  zh: cc38ee72ffaef5ae
 /desktop/updates/mandatory-update-policy:
-  en: 182a9c6705213e13
-  zh: 681762f83490f4c6
+  en: 6aa60c616822f03a
+  zh: 5050f169b0e1940e
 /desktop/updates/local-updater-qualification:
-  en: db5e898140a73d53
-  zh: 80a9d58c74b4bb24
+  en: 46e16d14db4d3382
+  zh: 661c49dda2706a8b
 /desktop/low-level-development-overrides:
   en: 8264b135871e8978
   zh: 0939aafb1b2961fc
