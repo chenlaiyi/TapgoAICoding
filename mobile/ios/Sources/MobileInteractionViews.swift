@@ -22,6 +22,7 @@ final class MobileInteractionCenter: ObservableObject {
     private var socket: URLSessionWebSocketTask?
     private var clientId: String?
     private var origin: URL?
+    @Published private(set) var connectedComputerID: String?
     private var generation = UUID()
     private let heartbeat = MobileSocketHeartbeat()
     private var retryTask: Task<Void, Never>?
@@ -41,6 +42,7 @@ final class MobileInteractionCenter: ObservableObject {
         disconnect(resetRetry: !reconnect)
         guard let computer, let origin = URL(string: computer.origin),
               let pairing = URL(string: computer.connectionURL) else { return }
+        connectedComputerID = computer.id
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         if let index = arguments.firstIndex(of: "--dsh-mobile-test-global-approval"),
@@ -123,6 +125,7 @@ final class MobileInteractionCenter: ObservableObject {
             }
             while current == generation {
                 let message = try await socket.receive()
+                guard current == generation else { return }
                 let bytes: Data
                 switch message {
                 case .string(let text): bytes = Data(text.utf8)
@@ -133,7 +136,7 @@ final class MobileInteractionCenter: ObservableObject {
                       frame["streamId"] as? String == streamId else { continue }
                 if frame["type"] as? String == "error" { throw URLError(.networkConnectionLost) }
                 if frame["type"] as? String == "item",
-                   let value = frame["value"] as? [String: Any] { receive(value) }
+                   let value = frame["value"] as? [String: Any] { receive(value, computer: computer) }
             }
         } catch {
             if current == generation {
@@ -142,7 +145,7 @@ final class MobileInteractionCenter: ObservableObject {
         }
     }
 
-    private func receive(_ value: [String: Any]) {
+    private func receive(_ value: [String: Any], computer: SavedComputer) {
         switch value["type"] as? String {
         case "ready":
             clientId = value["clientId"] as? String
@@ -163,12 +166,31 @@ final class MobileInteractionCenter: ObservableObject {
                 approvals.append(PendingApproval(id: id, agentId: agentId,
                     prompt: RemoteApproval(id: id, toolName: toolName,
                                            reason: localized ?? request["reason"] as? String)))
+                let label = computer.name
+                Task {
+                    await MobileNotifications.shared.post(
+                        title: "等待你的批准",
+                        body: MobileNotificationText.approval(sessionTitle: label, toolName: toolName),
+                        destination: MobileNotificationDestination(
+                            computerID: computer.id, sessionID: agentId, requestID: id),
+                        timeSensitive: true)
+                }
+
             } else if event == "user-questions/request" {
                 let items = (request["questions"] as? [[String: Any]] ?? [])
                     .compactMap(RemoteQuestionItem.init(wire:))
                 guard !items.isEmpty, !questions.contains(where: { $0.id == id }) else { return }
                 questions.append(PendingQuestion(id: id, agentId: agentId,
                     prompt: RemoteQuestion(id: id, items: items)))
+                let label = computer.name
+                Task {
+                    await MobileNotifications.shared.post(
+                        title: "等待你的回答",
+                        body: "\(label) · 智能体提出了一个问题",
+                        destination: MobileNotificationDestination(
+                            computerID: computer.id, sessionID: agentId, requestID: id),
+                        timeSensitive: true)
+                }
             }
         default: break
         }
@@ -262,6 +284,7 @@ final class MobileInteractionCenter: ObservableObject {
         session?.invalidateAndCancel()
         session = nil
         clientId = nil
+        connectedComputerID = nil
         origin = nil
         approvals = []
         questions = []
@@ -277,8 +300,34 @@ struct MobileInteractionOverlay: View {
     @ObservedObject var center: MobileInteractionCenter
     let computer: SavedComputer?
 
+    var notificationDestination: MobileNotificationDestination? = nil
+
+    private var preferredRequest: MobileNotificationDestination? {
+        guard notificationDestination?.computerID == computer?.id else { return nil }
+        return notificationDestination
+    }
+
+    private var preferredQuestion: MobileInteractionCenter.PendingQuestion? {
+        guard let route = preferredRequest, let requestID = route.requestID else { return nil }
+        return center.questions.first { $0.id == requestID && $0.agentId == route.sessionID }
+    }
+
+    private var visibleApproval: MobileInteractionCenter.PendingApproval? {
+        guard let computer, center.connectedComputerID == computer.id else { return nil }
+        if let route = preferredRequest, let requestID = route.requestID,
+           let approval = center.approvals.first(where: { $0.id == requestID && $0.agentId == route.sessionID }) {
+            return approval
+        }
+        return preferredQuestion == nil ? center.approvals.first : nil
+    }
+
+    private var visibleQuestion: MobileInteractionCenter.PendingQuestion? {
+        guard let computer, center.connectedComputerID == computer.id else { return nil }
+        return preferredQuestion ?? center.questions.first
+    }
+
     var body: some View {
-        if let approval = center.approvals.first {
+        if let approval = visibleApproval {
             prompt {
                 Text("来自 \(computer?.name ?? "Mac") 的开发确认")
                     .font(.caption).foregroundStyle(.secondary)
@@ -287,7 +336,7 @@ struct MobileInteractionOverlay: View {
                     onReject: { Task { await center.answer(approval, allowed: false) } },
                     onDelegate: { Task { await center.delegate(approval.id) } })
             }
-        } else if let question = center.questions.first {
+        } else if let question = visibleQuestion {
             prompt {
                 Text("来自 \(computer?.name ?? "Mac") 的问题")
                     .font(.caption).foregroundStyle(.secondary)

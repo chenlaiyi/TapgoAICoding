@@ -99,8 +99,10 @@ final class MobileConnectionUITests: XCTestCase {
                                "--dsh-mobile-test-sessions", "[]", "--dsh-mobile-test-start", "success",
                                "--dsh-mobile-test-messages", "[]", "--dsh-mobile-test-attachments"]
         app.launch()
+        XCTAssertTrue(app.staticTexts["launchBrand"].waitForNonExistence(timeout: 6))
         app.buttons["新对话输入框"].tap()
         let input = app.descendants(matching: .any)["newConversationInput"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
         input.tap()
         input.typeText("review this file")
         app.buttons["newConversationSend"].tap()
@@ -1234,6 +1236,80 @@ final class MobileConnectionUITests: XCTestCase {
         app.buttons["完成测试发送"].tap()
     }
 
+    func testTimeoutRetrySurvivesRelaunchAndKeepsNewDraft() {
+        let app = XCUIApplication()
+        let fixture = "https://retry-\(UUID().uuidString.lowercased()).example/?token=fixture&name=Studio"
+        app.launchArguments = [
+            "--dsh-mobile-test-url", fixture, "--dsh-mobile-test-send", "controlled-timeout",
+            "--dsh-mobile-test-sessions",
+            #"[{"sessionId":"retry","cwd":"/work/Retry","running":false,"updatedAt":1,"projections":{"values":{"title":"重试验收"}}}]"#,
+            "--dsh-mobile-test-messages", #"[{"id":1,"role":"user","text":"repeat this text"}]"#,
+            "--dsh-mobile-test-attachments"
+        ]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["launchBrand"].waitForNonExistence(timeout: 6))
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "重试验收")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let input = app.descendants(matching: .any)["chatComposerInput"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        input.tap()
+        input.typeText("repeat this text")
+        app.buttons["发送"].tap()
+        let complete = app.buttons["完成测试发送"]
+        XCTAssertTrue(complete.waitForExistence(timeout: 5))
+        complete.tap()
+        let retry = app.buttons["retryOriginalMessage"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        keepScreenshot(app, name: "original-message-unconfirmed")
+        app.terminate()
+        app.launchArguments = app.launchArguments.filter { $0 != "--dsh-mobile-test-attachments" }
+        app.launch()
+        XCTAssertTrue(app.staticTexts["launchBrand"].waitForNonExistence(timeout: 6))
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, "repeat this text")
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "fixture.txt")).firstMatch.exists)
+        input.tap()
+        input.typeText(" with new edits")
+        dismissKeyboard(app)
+        retry.tap()
+        XCTAssertTrue(complete.waitForExistence(timeout: 5))
+        complete.tap()
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
+        let expand = app.buttons["expandChatComposer"]
+        if expand.exists { expand.tap() }
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, "with new edits")
+        XCTAssertFalse(app.buttons["移除fixture.txt"].exists)
+    }
+
+    func testApprovalNotificationSwitchesToItsSourceMacAndOpensSession() {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--dsh-mobile-test-url", "https://notification.example/?token=fixture&name=First%20Mac",
+            "--dsh-mobile-test-second-computer",
+            "--dsh-mobile-test-sessions", "[]",
+            "--dsh-mobile-test-notification",
+            #"{"computerId":"https://second.example","sessionId":"target-session","requestId":"approval-2"}"#,
+            "--dsh-mobile-test-messages",
+            #"[{"id":1,"role":"user","text":"审批通知来源会话"}]"#,
+            "--dsh-mobile-test-global-approval",
+            #"{"eventId":"approval-2","agentId":"target-session","toolName":"bash","reason":"来自来源电脑"}"#
+        ]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["launchBrand"].waitForNonExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["来自 Second Mac 的开发确认"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["来自来源电脑"].exists)
+        keepScreenshot(app, name: "notification-source-approval")
+        app.buttons["允许一次"].tap()
+        let transcript = app.scrollViews["chatTranscript"]
+        XCTAssertTrue(transcript.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["审批通知来源会话"].waitForExistence(timeout: 5))
+        keepScreenshot(app, name: "notification-target-transcript")
+    }
+
     func testNewConversationFailureAndAdaptiveDarkComposer() {
         let app = XCUIApplication()
         app.launchArguments = ["--dsh-mobile-test-url", "https://creation.example/?token=fixture&name=Studio%20Mac",
@@ -1455,7 +1531,9 @@ final class MobileConnectionUITests: XCTestCase {
         }
         if let send { app.launchArguments += ["--dsh-mobile-test-send", send] }
         app.launch()
-        app.buttons["交互测试"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "交互测试")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
         XCTAssertTrue(app.descendants(matching: .any)["chatComposerInput"].waitForExistence(timeout: 5))
         return app
     }

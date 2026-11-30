@@ -1,73 +1,92 @@
+import CryptoKit
 import Foundation
 
-/// Text and mode kept for one unsent composer draft.
+/// Restorable composer contents and any submission awaiting a delivery receipt.
 struct MobileDraft: Codable, Equatable {
     var text: String
     var mode: MobileComposerMode
+    var attachments: [MobileDraftAttachment]? = nil
+    var pending: MobilePendingSubmission? = nil
+    var createdSessionID: String? = nil
+    var workspace: String? = nil
+
+    var isEmpty: Bool {
+        text.isEmpty && mode == .message && attachments?.isEmpty != false
+            && pending == nil && createdSessionID == nil
+    }
+
+    /// Retains edits and attachments added while the confirmed submission was in flight.
+    mutating func acknowledge(_ submission: MobilePendingSubmission) {
+        if text == submission.text {
+            text = ""
+        } else if !submission.text.isEmpty, text.hasPrefix(submission.text) {
+            text = String(text.dropFirst(submission.text.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let delivered = Set(submission.attachments.map(\.id))
+        attachments?.removeAll { delivered.contains($0.id) }
+        if mode == submission.mode { mode = .message }
+        pending = nil
+        createdSessionID = nil
+    }
 }
 
-/// Persists unsent composer text and mode per paired computer and conversation.
+/// Atomically stores drafts in private, non-backed-up files; legacy text drafts remain readable.
 enum MobileDraftStore {
-    /// Longest text kept; longer drafts are truncated rather than rejected.
-    static let maxCharacters = 8_000
-
     /// Storage key for one conversation's draft.
-    /// - Parameters:
-    ///   - computerID: stable paired-computer identity.
-    ///   - sessionID: conversation the draft belongs to.
-    /// - Returns: the defaults key.
     static func sessionKey(computerID: String, sessionID: String) -> String {
         "mobile.draft.\(computerID).\(sessionID)"
     }
 
     /// Storage key for one computer's new-conversation draft.
-    /// - Parameter computerID: stable paired-computer identity.
-    /// - Returns: the defaults key.
     static func newConversationKey(computerID: String) -> String {
         "mobile.draft.\(computerID).new"
     }
 
-    /// Reads one stored draft.
-    /// - Parameters:
-    ///   - key: key from `sessionKey` or `newConversationKey`.
-    ///   - defaults: defaults database; tests pass an isolated suite.
-    /// - Returns: the draft, or nil when nothing meaningful was stored.
-    static func load(key: String, defaults: UserDefaults = .standard) -> MobileDraft? {
-        guard let data = defaults.data(forKey: key),
-              let draft = try? JSONDecoder().decode(MobileDraft.self, from: data),
-              !(draft.text.isEmpty && draft.mode == .message) else { return nil }
-        return draft
+    /// Reads an atomic draft file or the previous defaults entry, and reports unreadable state.
+    static func load(key: String, defaults: UserDefaults = .standard,
+                     directory: URL? = nil) throws -> MobileDraft? {
+        let file = try fileURL(key: key, directory: directory)
+        do {
+            return try PropertyListDecoder().decode(MobileDraft.self, from: Data(contentsOf: file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            guard let legacy = defaults.data(forKey: key) else { return nil }
+            return try JSONDecoder().decode(MobileDraft.self, from: legacy)
+        }
     }
 
-    /// Stores one draft, or clears the key when it holds no meaningful input.
-    /// - Parameters:
-    ///   - draft: text and mode to keep.
-    ///   - key: key from `sessionKey` or `newConversationKey`.
-    ///   - defaults: defaults database; tests pass an isolated suite.
-    static func save(_ draft: MobileDraft, key: String, defaults: UserDefaults = .standard) {
-        var limited = draft
-        limited.text = String(draft.text.prefix(maxCharacters))
-        guard !(limited.text.isEmpty && limited.mode == .message),
-              let data = try? JSONEncoder().encode(limited) else {
+    /// Replaces the entire draft and pending submission together, or leaves the previous file on failure.
+    static func save(_ draft: MobileDraft, key: String, defaults: UserDefaults = .standard,
+                     directory: URL? = nil) throws {
+        let file = try fileURL(key: key, directory: directory)
+        if draft.isEmpty {
             defaults.removeObject(forKey: key)
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return
+            }
             return
         }
-        defaults.set(data, forKey: key)
-    }
-
-    /// Removes one stored draft.
-    /// - Parameters:
-    ///   - key: key from `sessionKey` or `newConversationKey`.
-    ///   - defaults: defaults database; tests pass an isolated suite.
-    static func clear(key: String, defaults: UserDefaults = .standard) {
+        var folder = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let data = try encoder.encode(draft)
+        #if os(iOS)
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: file, options: .atomic)
+        #endif
         defaults.removeObject(forKey: key)
     }
 
-    /// Removes every stored conversation and new-conversation draft.
-    /// - Parameter defaults: defaults database; tests pass an isolated suite.
-    static func clearAll(defaults: UserDefaults = .standard) {
-        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("mobile.draft.") {
-            defaults.removeObject(forKey: key)
-        }
+    private static func fileURL(key: String, directory: URL?) throws -> URL {
+        let folder = try directory ?? FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: false).appendingPathComponent("ComposerDrafts")
+        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder.appendingPathComponent(name)
     }
 }

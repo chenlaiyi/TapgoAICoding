@@ -3,70 +3,95 @@ import Foundation
 
 final class MobileDraftStoreTests: XCTestCase {
     private var defaults: UserDefaults!
+    private var directory: URL!
     private let suite = "mobile-draft-tests-\(UUID().uuidString)"
 
     override func setUp() {
         defaults = UserDefaults(suiteName: suite)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+    }
+
+    override func tearDownWithError() throws {
         defaults.removePersistentDomain(forName: suite)
+        if FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.removeItem(at: directory)
+        }
     }
 
-    override func tearDown() {
-        defaults.removePersistentDomain(forName: suite)
+    func testRoundTripsFullTextModeAndAttachments() throws {
+        let key = MobileDraftStore.sessionKey(computerID: "mac-a", sessionID: "s-1")
+        let attachment = MobileDraftAttachment(name: "photo.jpg", data: Data([1, 2, 3]), image: true)
+        let draft = MobileDraft(text: String(repeating: "字", count: 9_000), mode: .plan, attachments: [attachment])
+        try save(draft, key: key)
+        XCTAssertEqual(try load(key), draft)
+
+        let attachmentOnly = MobileDraft(text: "", mode: .message, attachments: [attachment])
+        try save(attachmentOnly, key: key)
+        XCTAssertEqual(try load(key), attachmentOnly)
     }
 
-    func testRoundTripsTextAndModePerConversation() {
-        let key = MobileDraftStore.sessionKey(computerID: "http://192.168.1.20:19389", sessionID: "s-1")
-        MobileDraftStore.save(MobileDraft(text: "继续检查队列", mode: .plan), key: key, defaults: defaults)
-        XCTAssertEqual(MobileDraftStore.load(key: key, defaults: defaults),
-                       MobileDraft(text: "继续检查队列", mode: .plan))
-    }
-
-    func testLongDraftsAreTruncated() {
+    func testLegacyDraftSurvivesAndMigrates() throws {
         let key = MobileDraftStore.sessionKey(computerID: "mac", sessionID: "s-1")
-        MobileDraftStore.save(MobileDraft(text: String(repeating: "字", count: 9_000), mode: .message),
-                              key: key, defaults: defaults)
-        XCTAssertEqual(MobileDraftStore.load(key: key, defaults: defaults)?.text.count, MobileDraftStore.maxCharacters)
-    }
-
-    func testEmptyMessageDraftClearsTheKey() {
-        let key = MobileDraftStore.sessionKey(computerID: "mac", sessionID: "s-1")
-        MobileDraftStore.save(MobileDraft(text: "草稿", mode: .message), key: key, defaults: defaults)
-        MobileDraftStore.save(MobileDraft(text: "", mode: .message), key: key, defaults: defaults)
-        XCTAssertNil(MobileDraftStore.load(key: key, defaults: defaults))
+        defaults.set(Data(#"{"text":"旧草稿","mode":"plan"}"#.utf8), forKey: key)
+        let draft = try XCTUnwrap(load(key))
+        XCTAssertEqual(draft.text, "旧草稿")
+        XCTAssertEqual(draft.mode, .plan)
+        try save(draft, key: key)
         XCTAssertNil(defaults.data(forKey: key))
+        XCTAssertEqual(try load(key), draft)
+        try save(MobileDraft(text: "", mode: .message), key: key)
+        XCTAssertNil(try load(key))
     }
 
-    func testComputersSessionsAndNewConversationsDoNotShareDrafts() {
+    func testComputersSessionsAndNewConversationsDoNotShareDrafts() throws {
         let first = MobileDraftStore.sessionKey(computerID: "mac-a", sessionID: "s-1")
         let second = MobileDraftStore.sessionKey(computerID: "mac-a", sessionID: "s-2")
         let otherComputer = MobileDraftStore.sessionKey(computerID: "mac-b", sessionID: "s-1")
         let newConversation = MobileDraftStore.newConversationKey(computerID: "mac-a")
-        MobileDraftStore.save(MobileDraft(text: "A", mode: .message), key: first, defaults: defaults)
-        MobileDraftStore.save(MobileDraft(text: "B", mode: .message), key: second, defaults: defaults)
-        MobileDraftStore.save(MobileDraft(text: "C", mode: .message), key: otherComputer, defaults: defaults)
-        XCTAssertEqual(MobileDraftStore.load(key: first, defaults: defaults)?.text, "A")
-        XCTAssertEqual(MobileDraftStore.load(key: second, defaults: defaults)?.text, "B")
-        XCTAssertEqual(MobileDraftStore.load(key: otherComputer, defaults: defaults)?.text, "C")
-        XCTAssertNil(MobileDraftStore.load(key: newConversation, defaults: defaults))
+        try save(MobileDraft(text: "A", mode: .message), key: first)
+        try save(MobileDraft(text: "B", mode: .message), key: second)
+        try save(MobileDraft(text: "C", mode: .message), key: otherComputer)
+        XCTAssertEqual(try load(first)?.text, "A")
+        XCTAssertEqual(try load(second)?.text, "B")
+        XCTAssertEqual(try load(otherComputer)?.text, "C")
+        XCTAssertNil(try load(newConversation))
     }
 
-    func testClearAllRemovesOnlyDraftKeys() {
-        let first = MobileDraftStore.sessionKey(computerID: "mac-a", sessionID: "s-1")
-        let second = MobileDraftStore.newConversationKey(computerID: "mac-b")
-        defaults.set("keep", forKey: "mobile.other")
-        MobileDraftStore.save(MobileDraft(text: "A", mode: .message), key: first, defaults: defaults)
-        MobileDraftStore.save(MobileDraft(text: "B", mode: .message), key: second, defaults: defaults)
-        MobileDraftStore.clearAll(defaults: defaults)
-        XCTAssertNil(MobileDraftStore.load(key: first, defaults: defaults))
-        XCTAssertNil(MobileDraftStore.load(key: second, defaults: defaults))
-        XCTAssertEqual(defaults.string(forKey: "mobile.other"), "keep")
-    }
-
-    func testModeWithoutTextSurvivesAndClearingRemovesIt() {
+    func testPendingOriginalSurvivesWithEditedDraftAndCreatedSession() throws {
         let key = MobileDraftStore.newConversationKey(computerID: "mac")
-        MobileDraftStore.save(MobileDraft(text: "", mode: .goal), key: key, defaults: defaults)
-        XCTAssertEqual(MobileDraftStore.load(key: key, defaults: defaults)?.mode, .goal)
-        MobileDraftStore.clear(key: key, defaults: defaults)
-        XCTAssertNil(MobileDraftStore.load(key: key, defaults: defaults))
+        let first = MobileDraftAttachment(name: "notes.txt", data: Data([1, 2, 3]), image: false)
+        let later = MobileDraftAttachment(name: first.name, data: Data([3, 2, 1]), image: false)
+        let submission = MobilePendingSubmission(text: "原始内容", mode: .message, attachments: [first],
+                                                 delivery: .steer, awaitingReceipt: true)
+        let draft = MobileDraft(text: "新的草稿", mode: .plan, attachments: [first, later],
+                                pending: submission, createdSessionID: "created-session", workspace: "/workspace")
+        try save(draft, key: key)
+        var restored = try XCTUnwrap(load(key))
+        XCTAssertEqual(restored, draft)
+        restored.acknowledge(try XCTUnwrap(restored.pending))
+        try save(restored, key: key)
+        XCTAssertEqual(try load(key), MobileDraft(text: "新的草稿", mode: .plan,
+                                                  attachments: [later], workspace: "/workspace"))
+    }
+
+    func testKnownDeliveryClearsTheSubmittedDraftAndLeavesOtherDrafts() throws {
+        let key = MobileDraftStore.sessionKey(computerID: "mac-a", sessionID: "s-1")
+        let other = MobileDraftStore.sessionKey(computerID: "mac-b", sessionID: "s-1")
+        let pending = MobilePendingSubmission(text: "重复发送同样的文字", mode: .message, attachments: [])
+        var draft = MobileDraft(text: pending.text, mode: .message, pending: pending)
+        try save(draft, key: key)
+        try save(draft, key: other)
+        draft.acknowledge(pending)
+        try save(draft, key: key)
+        XCTAssertNil(try load(key))
+        XCTAssertEqual(try load(other)?.pending, pending)
+    }
+
+    private func save(_ draft: MobileDraft, key: String) throws {
+        try MobileDraftStore.save(draft, key: key, defaults: defaults, directory: directory)
+    }
+
+    private func load(_ key: String) throws -> MobileDraft? {
+        try MobileDraftStore.load(key: key, defaults: defaults, directory: directory)
     }
 }

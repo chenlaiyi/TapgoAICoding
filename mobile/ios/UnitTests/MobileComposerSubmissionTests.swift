@@ -65,6 +65,53 @@ final class MobileComposerSubmissionTests: XCTestCase {
         XCTAssertEqual(paths, ["/api/session/uploadFileBinary", "/api/session/prompt"])
     }
 
+    func testTimeoutRetryUsesOriginalRequestIDAndPinnedDelivery() async throws {
+        var calls = 0
+        let pending = MobilePendingSubmission(text: "继续", mode: .message, attachments: [],
+                                              delivery: .steer, awaitingReceipt: true)
+        ComposerURLProtocol.handler = { request in
+            calls += 1
+            let args = try Self.arguments(request)
+            let prompt = try XCTUnwrap(args["request"] as? [String: Any])
+            XCTAssertEqual(prompt["requestId"] as? String, pending.requestId)
+            XCTAssertEqual(prompt["mode"] as? String, "steer")
+            XCTAssertEqual(prompt["sessionId"] as? String, "one")
+            if calls == 1 { throw URLError(.timedOut) }
+            return ["result": ["ok": true, "value": ["accepted": true]]]
+        }
+        let restored = try PropertyListDecoder().decode(MobilePendingSubmission.self,
+                                                        from: PropertyListEncoder().encode(pending))
+        func send(_ submission: MobilePendingSubmission) async throws {
+            try await transport.submit(text: submission.trimmedText, attachments: submission.attachments,
+                                       mode: submission.mode, sessionId: "one", requestId: submission.requestId,
+                                       delivery: submission.delivery)
+        }
+        do {
+            try await send(pending)
+            XCTFail("The first request should time out")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        try await send(restored)
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testFailedDraftPersistencePreventsFinalPrompt() async throws {
+        ComposerURLProtocol.handler = { _ in
+            XCTFail("The prompt must not reach the Host")
+            throw URLError(.badServerResponse)
+        }
+        do {
+            try await transport.submit(text: "继续", attachments: [], mode: .message,
+                                       sessionId: "one", requestId: "request-one") {
+                throw MobileComposerFailure.draftStorage
+            }
+            XCTFail("The persistence failure must reach the caller")
+        } catch {
+            XCTAssertEqual(error as? MobileComposerFailure, .draftStorage)
+        }
+    }
+
     func testPlanAndGoalUseCommandsWithAttachments() async throws {
         var lines: [String] = []
         ComposerURLProtocol.handler = { request in

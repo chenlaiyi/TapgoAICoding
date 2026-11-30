@@ -145,8 +145,6 @@ private final class RemoteSessions: ObservableObject {
     private var consecutiveFailures = 0
     /// Whether the last load failed because the route itself was unreachable.
     private(set) var transportUnreachable = false
-    /// The last first message this iPhone may already have delivered, so a retry of the same draft reuses its id.
-    private var pendingStart: MobilePendingSubmission?
 
     /// Reads the session list once.
     /// - Parameters:
@@ -443,32 +441,36 @@ private final class RemoteSessions: ObservableObject {
         throw RemoteError.unavailable
     }
 
-    func start(text: String?, computer: SavedComputer, cwd: String? = nil,
+    /// Creates or resumes a Session and submits its saved first message when provided.
+    func start(_ submission: MobilePendingSubmission?, computer: SavedComputer, cwd: String?,
                permission: String? = nil, model: ComposerModel? = nil, effort: String? = nil,
-               attachments: [MobileDraftAttachment] = [], mode: MobileComposerMode = .message,
-               existingSessionID: String? = nil, onCreated: ((String) -> Void)? = nil) async -> RemoteSession? {
+               existingSessionID: String? = nil, onCreated: (String) throws -> Void = { _ in },
+               beforeDelivery: () throws -> Void = {}) async -> (RemoteSession?, MobileSendOutcome) {
         guard !starting, let origin = URL(string: computer.origin),
-              let pairing = URL(string: computer.connectionURL) else { return nil }
+              let pairing = URL(string: computer.connectionURL) else { return (nil, .notSent) }
         starting = true
         startError = nil
         defer { starting = false }
+        var creating = false
+        var attempt = submission
+        attempt?.awaitingReceipt = false
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--dsh-mobile-test-sessions"),
            let index = arguments.firstIndex(of: "--dsh-mobile-test-start"),
            arguments.indices.contains(index + 1), arguments[index + 1] == "success" {
-            let id = existingSessionID ?? UUID().uuidString
-            onCreated?(id)
-            return RemoteSession(sessionId: id, cwd: cwd, running: false,
+            let id = existingSessionID ?? submission?.requestId ?? UUID().uuidString
+            guard (try? onCreated(id)) != nil else { return (nil, .notSent) }
+            return (RemoteSession(sessionId: id, cwd: cwd, running: false,
                                  updatedAt: Date().timeIntervalSince1970 * 1000,
-                                 projections: nil, draftTitle: "新对话测试")
+                                 projections: nil, draftTitle: "新对话测试"), .accepted)
         }
         if arguments.contains("--dsh-mobile-test-sessions"),
            let index = arguments.firstIndex(of: "--dsh-mobile-test-start"),
            arguments.indices.contains(index + 1), arguments[index + 1] == "delayed-failure" {
             try? await Task.sleep(for: .seconds(2))
             startError = "无法开始对话，请重试"
-            return nil
+            return (nil, .notSent)
         }
         #endif
         do {
@@ -491,26 +493,31 @@ private final class RemoteSessions: ObservableObject {
             if (response as? HTTPURLResponse)?.statusCode == 401 { throw RemoteError.pairingExpired }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RemoteError.unavailable }
             let workspaceId = workspaces.first(where: { $0.path == cwd })?.workspaceId
-            let createRequest: [String: Any] = workspaceId.map { ["workspaceId": $0] }
+            var createRequest: [String: Any] = workspaceId.map { ["workspaceId": $0] }
                 ?? cwd.map { ["cwd": $0] } ?? [:]
             let sessionId: String
             if let existingSessionID {
                 sessionId = existingSessionID
             } else {
-                let created = try await rpc(session: session, origin: origin,
-                                            method: "session/create", args: ["request": createRequest])
-                guard let id = created["sessionId"] as? String else { throw RemoteError.unavailable }
+                if let submission { createRequest["sessionId"] = submission.requestId }
+                creating = true
+                let created = try await MobileComposerTransport(session: session, origin: origin)
+                    .call("session/create", args: ["request": createRequest], timeout: 30)
+                guard let result = created as? [String: Any], let id = result["sessionId"] as? String else {
+                    throw RemoteError.unavailable
+                }
                 sessionId = id
-                onCreated?(id)
+                try onCreated(id)
+                creating = false
             }
-            if let model {
+            if submission?.awaitingReceipt != true, let model {
                 var selection: [String: Any] = ["sessionId": sessionId,
                                                 "provider": model.provider, "model": model.model]
                 if let effort { selection["reasoningEffort"] = effort }
                 _ = try await rpc(session: session, origin: origin, method: "session/selectModel",
                                   args: ["request": selection])
             }
-            if let permission {
+            if submission?.awaitingReceipt != true, let permission {
                 let result = try await rpc(session: session, origin: origin,
                                            method: "commands/execute", args: [
                                             "agentId": sessionId, "line": "/permission \(permission)",
@@ -519,35 +526,40 @@ private final class RemoteSessions: ObservableObject {
                 guard let command = result["result"] as? [String: Any],
                       command["kind"] as? String == "success" else { throw RemoteError.unavailable }
             }
-            if let text {
-                let candidate = MobilePendingSubmission(text: text, mode: mode, attachments: attachments)
-                let submission = pendingStart?.matches(candidate) == true
-                    ? MobilePendingSubmission(text: text, mode: mode, attachments: attachments,
-                                              requestId: pendingStart?.requestId ?? candidate.requestId)
-                    : candidate
-                pendingStart = submission
+            if let submission {
                 try await MobileComposerTransport(session: session, origin: origin)
-                    .submit(text: text, attachments: attachments, mode: mode, sessionId: sessionId,
-                            requestId: submission.requestId)
-                pendingStart = nil
+                    .submit(text: submission.trimmedText, attachments: submission.attachments,
+                            mode: submission.mode, sessionId: sessionId, requestId: submission.requestId) {
+                        try beforeDelivery()
+                        attempt?.awaitingReceipt = true
+                    }
             }
             error = nil
             if let model { MobileModelPreference.save(model.id, effort: effort, computerID: computer.id) }
-            return RemoteSession(sessionId: sessionId, cwd: cwd,
-                                 running: text != nil, updatedAt: Date().timeIntervalSince1970 * 1000,
-                                 projections: nil, draftTitle: text.flatMap { $0.isEmpty ? nil : String($0.prefix(40)) } ?? "新对话")
+            let text = submission?.trimmedText ?? ""
+            return (RemoteSession(sessionId: sessionId, cwd: cwd,
+                                  running: submission != nil, updatedAt: Date().timeIntervalSince1970 * 1000,
+                                  projections: nil, draftTitle: text.isEmpty ? "新对话" : String(text.prefix(40))),
+                    .accepted)
         } catch {
-            self.error = "无法开始对话：\(error.localizedDescription)"
+            if attempt?.isUnconfirmed(after: error) == true { return (nil, .unconfirmed) }
+            if creating, submission != nil {
+                if case MobileComposerFailure.hostRejected(let code, _, _) = error,
+                   !code.hasPrefix("gateway/") {
+                    startError = "无法创建对话：\(error.localizedDescription)"
+                    return (nil, .notSent)
+                }
+                return (nil, .unconfirmed)
+            }
             if case RemoteError.pairingExpired = error {
                 startError = "配对已过期，请从电脑重新扫码连接"
-            } else if (error as? URLError)?.code == .timedOut {
-                startError = "请求超时，未确认是否已发送；再次发送不会重复"
             } else if let failure = error as? MobileComposerFailure {
                 startError = "草稿与附件已保留：\(failure.localizedDescription)"
             } else {
                 startError = "无法开始对话，请重试"
             }
-            return nil
+            if submission == nil { self.error = startError }
+            return (nil, attempt?.awaitingReceipt == true ? .rejected : .notSent)
         }
     }
 
@@ -660,6 +672,8 @@ struct RemoteHomeView: View {
 
     @ObservedObject var connection: MobileConnection
     let computer: SavedComputer
+    var notificationDestination: MobileNotificationDestination? = nil
+    @State private var openedNotification = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sessions = RemoteSessions()
@@ -722,6 +736,20 @@ struct RemoteHomeView: View {
     private func projectTitle(_ path: String) -> String {
         sessions.workspaces.first(where: { $0.path == path })?.title
             ?? URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    /// Opens the notification directly on its paired computer, including sessions outside the loaded list.
+    private func openNotificationSessionIfNeeded() {
+        guard !openedNotification, let route = notificationDestination,
+              route.computerID == computer.id, connection.activeID == computer.id else { return }
+        openedNotification = true
+        if let found = sessions.items.first(where: { $0.sessionId == route.sessionID }) {
+            open(found)
+        } else {
+            open(RemoteSession(sessionId: route.sessionID, cwd: nil, running: false,
+                               updatedAt: Date().timeIntervalSince1970 * 1000,
+                               projections: nil, draftTitle: "对话"))
+        }
     }
 
     private func open(_ item: RemoteSession) {
@@ -828,9 +856,8 @@ struct RemoteHomeView: View {
                                 .accessibilityValue(collapsedProjects.contains(project) ? "已折叠" : "已展开")
                                 Button {
                                     Task {
-                                        if let session = await sessions.start(text: nil, computer: computer, cwd: project) {
-                                            open(session)
-                                        }
+                                        let (session, _) = await sessions.start(nil, computer: computer, cwd: project)
+                                        if let session { open(session) }
                                     }
                                 } label: {
                                     Image(systemName: "square.and.pencil")
@@ -967,6 +994,7 @@ struct RemoteHomeView: View {
             .onChange(of: showingNewConversation) { visible in
                 if !visible { Task { await loadSessions() } }
             }
+            .onAppear { openNotificationSessionIfNeeded() }
             // Returning from the background reads the list now instead of waiting for the next poll.
             .onChange(of: scenePhase) { phase in
                 if phase == .active { Task { await loadSessions(quietly: true) } }
@@ -1439,6 +1467,10 @@ private struct RemoteNewConversationView: View {
     @FocusState private var inputFocused: Bool
     @State private var draft = ""
     @State private var draftSaveTask: Task<Void, Never>?
+    @State private var sendTask: Task<Void, Never>?
+    @State private var pendingSubmission: MobilePendingSubmission?
+    @State private var draftStorageError: String?
+    @State private var draftLoaded = false
     @StateObject private var additions = MobileComposerAdditions()
     @State private var createdDraftID: String?
     @State private var selectedWorkspace: String?
@@ -1541,7 +1573,7 @@ private struct RemoteNewConversationView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showingDirectoryBrowser) {
             RemoteDirectoryBrowser(computer: computer, sessions: sessions) { path in
-                selectedWorkspace = path
+                chooseWorkspace(path)
                 showingDirectoryBrowser = false
             }
         }
@@ -1560,33 +1592,35 @@ private struct RemoteNewConversationView: View {
         }
         .task {
             sessions.startError = nil
-            selectedWorkspace = availableWorkspaces.first?.path
-            restoreDraft()
+            if !draftLoaded {
+                selectedWorkspace = availableWorkspaces.first?.path
+                restoreDraft()
+            }
             inputFocused = true
         }
         .onChange(of: draft) { _ in scheduleDraftSave() }
         .onChange(of: additions.mode) { _ in scheduleDraftSave() }
+        .onChange(of: additions.attachments) { _ in saveDraftNow() }
         .onChange(of: scenePhase) { phase in
             if phase != .active { saveDraftNow() }
         }
         .onDisappear {
+            sendTask?.cancel()
             voice.cancel()
             saveDraftNow()
         }
         .onChange(of: showingCreatedSession) { visible in
             guard !visible, pendingNewConversation else { return }
             pendingNewConversation = false
-            draft = ""
-            MobileDraftStore.clear(key: newDraftKey)
-            additions.mode = .message
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(350))
                 inputFocused = true
             }
         }
-        .onChange(of: selectedWorkspace) { _ in createdDraftID = nil }
         .onChange(of: sessions.workspaces.count) { _ in
-            if selectedWorkspace == nil { selectedWorkspace = availableWorkspaces.first?.path }
+            if selectedWorkspace == nil, pendingSubmission == nil, createdDraftID == nil {
+                selectedWorkspace = availableWorkspaces.first?.path
+            }
         }
     }
 
@@ -1620,7 +1654,7 @@ private struct RemoteNewConversationView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("选择项目目录")
-                .disabled(submitting)
+                .disabled(submitting || pendingSubmission != nil)
                 selectionRow("laptopcomputer", "在这台 Mac 工作", selectable: false)
             }
             .padding(.horizontal, 26)
@@ -1648,7 +1682,7 @@ private struct RemoteNewConversationView: View {
     private var projectMenu: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                selectedWorkspace = nil
+                chooseWorkspace(nil)
                 showingProjectMenu = false
             } label: {
                 projectMenuRow("不在项目中工作", symbol: "bubble.left", selected: selectedWorkspace == nil)
@@ -1658,7 +1692,7 @@ private struct RemoteNewConversationView: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(availableWorkspaces, id: \.path) { workspace in
                         Button {
-                            selectedWorkspace = workspace.path
+                            chooseWorkspace(workspace.path)
                             showingProjectMenu = false
                         } label: {
                             projectMenuRow(workspace.title, symbol: "folder",
@@ -1742,6 +1776,7 @@ private struct RemoteNewConversationView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 14) {
             MobileComposerAttachmentStrip(additions: additions)
+            draftDeliveryFeedback
             if submitting {
                 Text("正在创建对话…")
                     .font(.footnote)
@@ -1760,6 +1795,7 @@ private struct RemoteNewConversationView: View {
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
+                    .disabled(pendingSubmission != nil)
                     .accessibilityIdentifier("newConversationRetry")
                 }
             }
@@ -1851,27 +1887,61 @@ private struct RemoteNewConversationView: View {
                 .contentShape(Rectangle())
             }
             .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !additions.hasAttachments)
-                      || submitting || sessions.starting || additions.importing
+                      || pendingSubmission != nil || submitting || sessions.starting || additions.importing
                       || (additions.mode == .goal && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             .accessibilityLabel(submitting ? "正在创建对话" : "发送新对话")
             .accessibilityIdentifier("newConversationSend")
         }
     }
 
-    /// Storage key for this computer's new-conversation draft.
+    @ViewBuilder
+    private var draftDeliveryFeedback: some View {
+        if let draftStorageError {
+            Text(draftStorageError).font(.caption).foregroundStyle(.orange)
+        }
+        if let pendingSubmission, !submitting {
+            MobilePendingSubmissionNotice(
+                submission: pendingSubmission, canReplay: pendingSubmission.canReplay(),
+                connected: true, onRetry: { start(pendingSubmission) },
+                onForget: { updateDraft(pending: nil, sessionID: pendingSubmission.awaitingReceipt ? nil : createdDraftID) })
+        }
+    }
+
     private var newDraftKey: String {
         MobileDraftStore.newConversationKey(computerID: computer.id)
     }
 
-    /// Restores an unsent new-conversation draft once, without overwriting newer typing.
-    private func restoreDraft() {
-        guard draft.isEmpty, additions.mode == .message,
-              let stored = MobileDraftStore.load(key: newDraftKey) else { return }
-        draft = stored.text
-        additions.mode = stored.mode
+    private func chooseWorkspace(_ path: String?) {
+        guard pendingSubmission == nil, selectedWorkspace != path else { return }
+        selectedWorkspace = path
+        createdDraftID = nil
+        saveDraftNow()
     }
 
-    /// Debounces one draft write so typing does not touch defaults on every key.
+    private var currentDraft: MobileDraft {
+        MobileDraft(text: draft, mode: additions.mode, attachments: additions.attachments,
+                    pending: pendingSubmission, createdSessionID: createdDraftID,
+                    workspace: selectedWorkspace)
+    }
+
+    private func restoreDraft() {
+        do {
+            let stored = try MobileDraftStore.load(key: newDraftKey)
+            draftLoaded = true
+            guard let stored else { return }
+            pendingSubmission = stored.pending
+            createdDraftID = stored.createdSessionID
+            if stored.pending != nil || stored.createdSessionID != nil {
+                selectedWorkspace = stored.workspace
+            }
+            draft = stored.text
+            additions.restoreAttachments(stored.attachments ?? [])
+            additions.mode = stored.mode
+        } catch {
+            draftStorageError = "无法读取本机草稿，请重新打开新对话后重试"
+        }
+    }
+
     private func scheduleDraftSave() {
         draftSaveTask?.cancel()
         draftSaveTask = Task {
@@ -1881,45 +1951,93 @@ private struct RemoteNewConversationView: View {
         }
     }
 
-    /// Writes the current draft, clearing the key when the composer is empty.
     private func saveDraftNow() {
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        MobileDraftStore.save(MobileDraft(text: draft, mode: additions.mode), key: newDraftKey)
+        writeDraft(currentDraft)
+    }
+
+    @discardableResult
+    private func updateDraft(pending: MobilePendingSubmission?, sessionID: String?) -> Bool {
+        var value = currentDraft
+        value.pending = pending
+        value.createdSessionID = sessionID
+        guard writeDraft(value) else { return false }
+        pendingSubmission = pending
+        createdDraftID = sessionID
+        return true
+    }
+
+    @discardableResult
+    private func writeDraft(_ value: MobileDraft) -> Bool {
+        guard draftLoaded else { return false }
+        do {
+            try MobileDraftStore.save(value, key: newDraftKey)
+            draftStorageError = nil
+            return true
+        } catch {
+            draftStorageError = "无法保存本机草稿，请保留输入并重试"
+            return false
+        }
     }
 
     private func startDraft() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!text.isEmpty || additions.hasAttachments), !submitting, !sessions.starting,
-              !additions.importing, additions.mode != .goal || !text.isEmpty else { return }
-        let submittedDraft = draft
-        let submittedAttachments = additions.attachments
-        let submittedMode = additions.mode
+        guard pendingSubmission == nil else { return }
+        let submission = MobilePendingSubmission(text: draft, mode: additions.mode, attachments: additions.attachments)
+        guard !submission.trimmedText.isEmpty || (!submission.attachments.isEmpty && submission.mode != .goal) else { return }
+        start(submission)
+    }
+
+    private func start(_ submission: MobilePendingSubmission) {
+        guard !submitting, !sessions.starting, !additions.importing, submission.canReplay(),
+              updateDraft(pending: submission, sessionID: createdDraftID) else { return }
         submitting = true
         showingProjectMenu = false
         additions.showingMenu = false
-        Task {
-            defer { submitting = false }
-            if let session = await sessions.start(text: text, computer: computer,
-                                                  cwd: selectedWorkspace, permission: selectedPermission,
-                                                  model: currentModel, effort: currentEffort,
-                                                  attachments: submittedAttachments,
-                                                  mode: submittedMode, existingSessionID: createdDraftID,
-                                                  onCreated: { createdDraftID = $0 }) {
+        sendTask = Task {
+            defer {
+                submitting = false
+                sendTask = nil
+            }
+            var dispatched = submission
+            dispatched.awaitingReceipt = true
+            let (session, outcome) = await sessions.start(
+                submission, computer: connection.computers.first { $0.id == computer.id } ?? computer,
+                cwd: selectedWorkspace, permission: selectedPermission, model: currentModel,
+                effort: currentEffort, existingSessionID: createdDraftID,
+                onCreated: { id in
+                    try Task.checkCancellation()
+                    guard updateDraft(pending: submission, sessionID: id) else { throw MobileComposerFailure.draftStorage }
+                },
+                beforeDelivery: {
+                    try Task.checkCancellation()
+                    guard updateDraft(pending: dispatched, sessionID: createdDraftID) else { throw MobileComposerFailure.draftStorage }
+                })
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .accepted:
+                guard let session else { return }
+                var remaining = currentDraft
+                remaining.acknowledge(submission)
+                guard writeDraft(remaining) else { return }
                 inputFocused = false
-                if draft == submittedDraft {
-                    draft = ""
-                    MobileDraftStore.clear(key: newDraftKey)
-                }
-                let delivered = Set(submittedAttachments.map(\.id))
-                additions.attachments.removeAll { delivered.contains($0.id) }
-                if additions.mode == submittedMode { additions.mode = .message }
+                draft = remaining.text
+                additions.removeDelivered(Set(submission.attachments.map(\.id)))
+                additions.mode = remaining.mode
+                pendingSubmission = nil
                 createdDraftID = nil
                 createdSession = session
                 showingCreatedSession = true
+            case .rejected:
+                updateDraft(pending: nil, sessionID: createdDraftID)
+            case .notSent:
+                if !submission.awaitingReceipt { updateDraft(pending: nil, sessionID: createdDraftID) }
+            case .unconfirmed:
+                break
             }
         }
     }
+
 }
 
 private struct RemoteDirectoryBrowser: View {

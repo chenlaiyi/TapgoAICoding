@@ -20,61 +20,105 @@ enum MobileComposerMode: String, CaseIterable, Codable {
 }
 
 /// How a prompt enters a Session that is already running a turn.
-enum MobilePromptDelivery: String {
+enum MobilePromptDelivery: String, Codable {
     /// Wait until the running turn finishes.
     case queue
     /// Hand the message to the running turn as steering.
     case steer
 }
 
-struct MobileDraftAttachment: Identifiable, Equatable {
-    let id = UUID()
+struct MobileDraftAttachment: Identifiable, Codable, Equatable {
+    var id = UUID()
     let name: String
     let data: Data
     let image: Bool
 }
 
-enum MobileComposerFailure: LocalizedError {
-    case invalidImage, unavailable, rejected(String)
+enum MobileComposerFailure: LocalizedError, Equatable {
+    case invalidImage, unavailable, draftStorage, rejected(String)
+    /// Typed Host RPC refusal carrying its machine error code and optional nested detail code.
+    case hostRejected(code: String, message: String?, detailsCode: String? = nil)
+
     var errorDescription: String? {
         switch self {
         case .invalidImage: "照片格式不可用"
+        case .draftStorage: "无法保存本机草稿，请保留输入并重试"
         case .unavailable: "连接不可用或此电脑不支持该操作"
         case .rejected(let message): message
+        case .hostRejected(let code, let message, _):
+            Self.localizedHostMessage(code: code, fallback: message)
+        }
+    }
+
+    /// Maps typed Host prompt/command/subagent error codes to actionable Chinese feedback.
+    /// - Parameters:
+    ///   - code: machine error code returned by the Host RPC envelope.
+    ///   - fallback: server message when no specific mapping applies.
+    /// - Returns: user-facing Chinese error explanation.
+    static func localizedHostMessage(code: String, fallback: String?) -> String {
+        switch code {
+        case "session/steer-unavailable":
+            return "当前回合已结束，未插话；可重新发送"
+        case "session/agent-busy":
+            return "当前回合已不再支持此操作，请刷新后重试"
+        case "session/model-unavailable":
+            return "当前模型不可用，请先切换可用模型"
+        case "session/attachment-invalid", "subagent/attachment-invalid":
+            if let fallback, fallback.localizedCaseInsensitiveContains("does not support image") {
+                return "当前模型不支持图片输入，请切换支持视觉的模型或移除图片"
+            }
+            return fallback ?? "附件超出限制或格式不受支持"
+        case "subagent/not-resumable":
+            return "此子智能体不支持继续对话"
+        case "subagent/unauthorized":
+            return "无权向该子智能体发送消息"
+        case "subagent/delivery-unavailable":
+            return "子智能体当前无法接收消息，请稍后重试"
+        case "subagent/model-unavailable":
+            return "该模型不可用于此子智能体，请切换其他模型"
+        case "subagent/model-selection-unavailable":
+            return "当前子智能体暂不支持切换模型"
+        case "subagent/model-selection-unconfirmed":
+            return "模型切换结果未确认，请刷新查看当前模型"
+        default:
+            return fallback ?? "连接不可用或此电脑不支持该操作"
         }
     }
 }
 
-/// Identity of one chat submission, reused when the same draft is sent again after an unknown outcome.
-struct MobilePendingSubmission: Equatable {
-    let requestId: String
+/// The original payload and delivery identity retained across process restarts.
+struct MobilePendingSubmission: Codable, Equatable {
+    var requestId = UUID().uuidString
     let text: String
     let mode: MobileComposerMode
-    let attachmentNames: [String]
-    let attachmentBytes: Int
+    let attachments: [MobileDraftAttachment]
+    var delivery: MobilePromptDelivery = .queue
+    var awaitingReceipt = false
 
-    /// Records the payload the Host deduplicates by request id.
-    /// - Parameters:
-    ///   - text: Message text exactly as typed.
-    ///   - mode: Composer mode used for delivery.
-    ///   - attachments: Draft attachments submitted with the text.
-    ///   - requestId: Existing identity to keep for an unchanged draft.
-    init(text: String, mode: MobileComposerMode, attachments: [MobileDraftAttachment],
-         requestId: String = UUID().uuidString) {
-        self.requestId = requestId
-        self.text = text
-        self.mode = mode
-        self.attachmentNames = attachments.map(\.name)
-        self.attachmentBytes = attachments.reduce(0) { $0 + $1.data.count }
+    var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The Host deduplicates ordinary session prompts. Commands and child deliveries can only retry before dispatch.
+    func canReplay(isSubagent: Bool = false) -> Bool {
+        !awaitingReceipt || (mode == .message && !isSubagent)
     }
 
-    /// Whether `other` delivers the same message, so this submission's request id may be reused.
-    /// - Parameter other: The submission about to be sent.
-    /// - Returns: `true` when text, mode, and attachments are unchanged.
-    func matches(_ other: MobilePendingSubmission) -> Bool {
-        text == other.text && mode == other.mode
-            && attachmentNames == other.attachmentNames && attachmentBytes == other.attachmentBytes
+    /// Errors without a definitive Host refusal leave a dispatched request unresolved.
+    func isUnconfirmed(after error: Error) -> Bool {
+        guard awaitingReceipt else { return false }
+        switch error {
+        case MobileComposerFailure.hostRejected(let code, _, _):
+            return code.hasPrefix("gateway/") || code.hasSuffix("/not-found")
+        case MobileComposerFailure.rejected:
+            return false
+        default:
+            return true
+        }
     }
+}
+
+/// Whether a send can release the persisted delivery identity.
+enum MobileSendOutcome {
+    case accepted, rejected, notSent, unconfirmed
 }
 
 /// Authenticated wire requests shared by new and existing conversation composers.
@@ -100,7 +144,19 @@ struct MobileComposerTransport {
         let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = body["result"] as? [String: Any], result["ok"] as? Bool == true else {
+              let result = body["result"] as? [String: Any] else {
+            throw MobileComposerFailure.unavailable
+        }
+        guard result["ok"] as? Bool == true else {
+            if let error = result["error"] as? [String: Any],
+               let code = error["code"] as? String, !code.isEmpty {
+                let details = error["details"] as? [String: Any]
+                let detailsCode = details?["code"] as? String
+                throw MobileComposerFailure.hostRejected(
+                    code: code,
+                    message: error["message"] as? String,
+                    detailsCode: detailsCode)
+            }
             throw MobileComposerFailure.unavailable
         }
         return result["value"] ?? NSNull()
@@ -144,9 +200,11 @@ struct MobileComposerTransport {
     ///   - sessionId: Session receiving the message.
     ///   - requestId: Submission identity the Host deduplicates by.
     ///   - delivery: whether a busy Session queues the message or steers the running turn.
+    ///   - beforeDelivery: persists the submission after preparation and before the final request.
     func submit(text: String, attachments: [MobileDraftAttachment], mode: MobileComposerMode,
                 sessionId: String, requestId: String,
-                delivery: MobilePromptDelivery = .queue) async throws {
+                delivery: MobilePromptDelivery = .queue,
+                beforeDelivery: () throws -> Void = {}) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if mode == .goal {
             let control = trimmed.lowercased()
@@ -159,6 +217,7 @@ struct MobileComposerTransport {
             throw MobileComposerFailure.rejected("请填写具体方案要求；退出方案模式请使用退出按钮")
         }
         let content = try await content(text: text, attachments: attachments, sessionId: sessionId)
+        try beforeDelivery()
         if let command = mode.command {
             try await execute(line: "/\(command)\(text.isEmpty ? "" : " " + text)",
                               attachments: content.filter { $0["type"] as? String != "text" }, sessionId: sessionId)
