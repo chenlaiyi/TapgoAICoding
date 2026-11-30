@@ -109,6 +109,7 @@ private final class RemoteChat: ObservableObject {
 
     func completeTestSend() {
         let succeeds = ProcessInfo.processInfo.arguments.contains("controlled-success")
+            || ProcessInfo.processInfo.arguments.contains("controlled-timeout")
         testSendCompletion?.resume(returning: succeeds)
         testSendCompletion = nil
         testSendPending = false
@@ -269,8 +270,6 @@ private final class RemoteChat: ObservableObject {
     var goalRoundsStarted: Int? { composerState.goalRoundsStarted }
     var goalMaxRounds: Int? { composerState.goalMaxRounds }
     private var sessionId: String?
-    /// The submission the Host may already have accepted, so a resend of the same draft reuses its request id.
-    private var pendingSubmission: MobilePendingSubmission?
     /// Pairing needed to read attachment bytes through the Host.
     private var computer: SavedComputer?
     /// Owner of the paired routes, consulted when the active one stops answering.
@@ -444,7 +443,6 @@ private final class RemoteChat: ObservableObject {
             queueBusyItemID = nil
             queueError = nil
             lastFrameAt = nil
-            pendingSubmission = nil
             attachmentImages = [:]
             failedAttachments = []
             loadingAttachments = []
@@ -1416,55 +1414,50 @@ private final class RemoteChat: ObservableObject {
         return "调用工具"
     }
 
-    /// Delivers one composer submission.
-    /// - Parameters:
-    ///   - text: message text to send.
-    ///   - attachments: draft attachments submitted with it.
-    ///   - mode: composer mode that selects the command path.
-    ///   - steer: whether a running turn receives this message immediately.
-    ///   - computer: pairing used for the authenticated request.
-    ///   - sessionId: Session receiving the message.
-    /// - Returns: `true` when the Host accepted the message.
-    func send(_ text: String, attachments: [MobileDraftAttachment], mode: MobileComposerMode,
-              steer: Bool = false, computer: SavedComputer, sessionId: String) async -> Bool {
-        guard !sending, connected, !text.isEmpty || !attachments.isEmpty else { return false }
+    /// Sends the saved payload and reports whether the Host accepted it, refused it, or may have accepted it.
+    func send(_ submission: MobilePendingSubmission, computer: SavedComputer, sessionId: String,
+              beforeDelivery: () throws -> Void) async -> MobileSendOutcome {
+        guard !sending, connected else { return .notSent }
         sending = true
         defer { sending = false }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--dsh-mobile-test-send") {
+            let timeout = ProcessInfo.processInfo.arguments.contains("controlled-timeout")
+            if timeout {
+                do { try beforeDelivery() }
+                catch { return .notSent }
+            }
             let delivered = await withCheckedContinuation { continuation in
                 testSendCompletion = continuation
                 testSendPending = true
             }
+            if timeout && !submission.awaitingReceipt { return .unconfirmed }
             error = delivered ? nil : "发送失败，草稿已保留，请再次发送"
-            return delivered
+            return delivered ? .accepted : .notSent
         }
         #endif
-        guard let session, let origin = URL(string: computer.origin) else { return false }
-        let candidate = MobilePendingSubmission(text: text, mode: mode, attachments: attachments)
-        let submission = pendingSubmission?.matches(candidate) == true
-            ? MobilePendingSubmission(text: text, mode: mode, attachments: attachments,
-                                      requestId: pendingSubmission?.requestId ?? candidate.requestId)
-            : candidate
-        pendingSubmission = submission
+        guard let session, let origin = URL(string: computer.origin) else { return .notSent }
+        var attempt = submission
+        attempt.awaitingReceipt = false
         do {
             try await MobileComposerTransport(session: session, origin: origin)
-                .submit(text: text, attachments: attachments, mode: mode, sessionId: sessionId,
-                        requestId: submission.requestId, delivery: steer ? .steer : .queue)
-            pendingSubmission = nil
+                .submit(text: submission.trimmedText, attachments: submission.attachments,
+                        mode: submission.mode, sessionId: sessionId, requestId: submission.requestId,
+                        delivery: submission.delivery) {
+                    try beforeDelivery()
+                    attempt.awaitingReceipt = true
+                }
             error = nil
-            if queueUnavailable { await refreshQueue(computer: computer) }
-            return true
-        } catch ChatFailure.rejected(let code, _) where code == "session/steer-unavailable" {
-            self.error = "当前回合已结束，未插话；可重新发送"
-            return false
+            if queueUnavailable { Task { await self.refreshQueue(computer: computer) } }
+            return .accepted
         } catch {
-            if (error as? URLError)?.code == .timedOut {
-                self.error = "请求超时，未确认是否送达；再次发送不会重复"
-                return false
+            if attempt.isUnconfirmed(after: error) { return .unconfirmed }
+            if case MobileComposerFailure.hostRejected(let code, let message, _) = error {
+                self.error = "发送失败，草稿与附件已保留：\(MobileComposerFailure.localizedHostMessage(code: code, fallback: message))"
+            } else {
+                self.error = "发送失败，草稿与附件已保留：\(error.localizedDescription)"
             }
-            self.error = "发送失败，草稿与附件已保留：\(error.localizedDescription)"
-            return false
+            return attempt.awaitingReceipt ? .rejected : .notSent
         }
     }
 
@@ -1472,7 +1465,7 @@ private final class RemoteChat: ObservableObject {
     /// - Parameter event: the committed `turn/end` event.
     private func notifyTurnEnd(_ event: [String: Any]) {
         guard let data = event["data"] as? [String: Any],
-              let sessionId, let kind = (data["reason"] as? [String: Any])?["kind"] as? String else { return }
+              let computer, let sessionId, let kind = (data["reason"] as? [String: Any])?["kind"] as? String else { return }
         let sessionTitle = self.sessionTitle ?? "点点够"
         let reply = lines.last(where: { $0.role == "assistant" })?.text ?? ""
         Task {
@@ -1483,7 +1476,8 @@ private final class RemoteChat: ObservableObject {
                 body: isFailure
                     ? MobileNotificationText.failed(sessionTitle: sessionTitle, reason: kind)
                     : MobileNotificationText.completed(sessionTitle: sessionTitle, reply: reply),
-                sessionId: sessionId)
+                destination: MobileNotificationDestination(computerID: computer.id, sessionID: sessionId),
+                timeSensitive: isFailure)
         }
     }
 
@@ -2094,6 +2088,10 @@ struct RemoteChatView: View {
     @State private var removingQueueItem: MobileQueuedItem?
     @State private var queueDraft = ""
     @State private var draftSaveTask: Task<Void, Never>?
+    @State private var sendTask: Task<Void, Never>?
+    @State private var pendingSubmission: MobilePendingSubmission?
+    @State private var draftStorageError: String?
+    @State private var draftLoaded = false
     /// Whether a message sent while a turn runs waits in the queue or steers that turn.
     @AppStorage("mobile.followUp.delivery") private var followUpDelivery = MobilePromptDelivery.queue.rawValue
     @State private var effortTarget: MobileModel?
@@ -2289,7 +2287,6 @@ struct RemoteChatView: View {
                         }
                     })
                     .onChange(of: chat.lines) { _ in
-                        reconcileDraftWithHistory()
                         restoreReadingPositionIfNeeded(reader: reader)
                         scrollToNewest(reader: reader)
                     }
@@ -2348,6 +2345,7 @@ struct RemoteChatView: View {
                 .padding(.horizontal, 16)
             }
             VStack(alignment: .leading, spacing: 8) {
+                draftDeliveryFeedback
                 if let statusError = chat.composerStatusError {
                     Text(statusError).font(.caption).foregroundStyle(.orange)
                 }
@@ -2447,24 +2445,6 @@ struct RemoteChatView: View {
                               thumbnail: chat.attachmentImage(target.reference),
                               loader: { await chat.attachmentData(target.reference) })
         }
-        .onChange(of: interactions.approvals.count) { _ in
-            guard let latest = interactions.approvals.last else { return }
-            Task {
-                await MobileNotifications.shared.post(
-                    title: "等待你的批准",
-                    body: MobileNotificationText.approval(sessionTitle: chatTitle, toolName: latest.prompt.toolName),
-                    sessionId: sessionId ?? "")
-            }
-        }
-        .onChange(of: interactions.questions.count) { _ in
-            guard interactions.questions.last != nil else { return }
-            Task {
-                await MobileNotifications.shared.post(
-                    title: "等待你的回答",
-                    body: "\(chatTitle) · 智能体提出了一个问题",
-                    sessionId: sessionId ?? "")
-            }
-        }
         .onChange(of: scenePhase) { phase in
             if phase != .active { saveDraftNow() }
             if phase == .background { backgroundedAt = .now }
@@ -2488,6 +2468,7 @@ struct RemoteChatView: View {
             scheduleDraftSave()
         }
         .onChange(of: additions.mode) { _ in scheduleDraftSave() }
+        .onChange(of: additions.attachments) { _ in saveDraftNow() }
         .onChange(of: chat.running) { _ in updateLiveActivity() }
         .onChange(of: chat.liveActivityDetail) { _ in updateLiveActivity() }
         .onChange(of: chat.nextPrompts) { _ in applyRecommendation() }
@@ -2499,6 +2480,7 @@ struct RemoteChatView: View {
             if !running { applyRecommendation() }
         }
         .onDisappear {
+            sendTask?.cancel()
             voice.cancel()
             saveDraftNow()
             MobileReadingPosition.save(followingLatest ? nil : topVisibleID,
@@ -3127,7 +3109,7 @@ struct RemoteChatView: View {
             && !additions.hasAttachments
         let busy = chat.sending || chat.cancelling
         let enabled = (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || additions.hasAttachments)
-            && !chat.sending && !chat.loading && chat.connected && !additions.importing
+            && pendingSubmission == nil && sendTask == nil && !chat.sending && !chat.loading && chat.connected && !additions.importing
             && (additions.mode != .goal || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         return Button {
             if stopping {
@@ -3162,53 +3144,89 @@ struct RemoteChatView: View {
         }
     }
 
-    /// Sends the current draft, syncing any in-progress dictation first.
+    /// Submits the current composer contents when no earlier delivery needs confirmation.
     private func primaryButtonSend() {
-        let submittedDraft = draft
-        let submittedAttachments = additions.attachments
-        let submittedMode = additions.mode
-        let text = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !submittedAttachments.isEmpty else { return }
+        guard pendingSubmission == nil else { return }
+        let steer = chat.queueRunning && followUpDelivery == MobilePromptDelivery.steer.rawValue
+        let submission = MobilePendingSubmission(text: draft, mode: additions.mode,
+                                                 attachments: additions.attachments, delivery: steer ? .steer : .queue)
+        guard !submission.trimmedText.isEmpty || !submission.attachments.isEmpty else { return }
+        send(submission)
+    }
+
+    private func send(_ submission: MobilePendingSubmission) {
+        guard sendTask == nil, chat.connected,
+              submission.canReplay() else { return }
         scrollRequestCount += 1
-        Task {
-            let steer = chat.queueRunning && followUpDelivery == MobilePromptDelivery.steer.rawValue
-            if await chat.send(text, attachments: submittedAttachments, mode: submittedMode,
-                               steer: steer, computer: computer, sessionId: sessionId) {
-                if draft == submittedDraft {
-                    draft = ""
-                    MobileDraftStore.clear(key: draftKey)
-                } else if draft.hasPrefix(submittedDraft) {
-                    draft = String(draft.dropFirst(submittedDraft.count))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    MobileDraftStore.save(MobileDraft(text: draft, mode: additions.mode), key: draftKey)
-                }
-                let delivered = Set(submittedAttachments.map(\.id))
-                additions.attachments.removeAll { delivered.contains($0.id) }
-                if additions.mode == submittedMode { additions.mode = .message }
+        sendTask = Task {
+            defer { sendTask = nil }
+            var dispatched = submission
+            dispatched.awaitingReceipt = true
+            let outcome = await chat.send(submission, computer: computer, sessionId: sessionId) {
+                try Task.checkCancellation()
+                guard updatePending(dispatched) else { throw MobileComposerFailure.draftStorage }
+            }
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .accepted:
+                var remaining = currentDraft
+                remaining.acknowledge(submission)
+                guard writeDraft(remaining) else { return }
+                draft = remaining.text
+                additions.removeDelivered(Set(submission.attachments.map(\.id)))
+                additions.mode = remaining.mode
+                pendingSubmission = nil
+                draftFromRecommendation = false
+                recommendationPrefill = nil
+            case .rejected:
+                updatePending(nil)
+            case .notSent, .unconfirmed:
+                break
             }
         }
     }
 
-    /// Storage key for this conversation's unsent draft.
+    @ViewBuilder
+    private var draftDeliveryFeedback: some View {
+        if let draftStorageError {
+            Text(draftStorageError).font(.caption).foregroundStyle(.orange)
+        }
+        if let pendingSubmission, sendTask == nil {
+            MobilePendingSubmissionNotice(
+                submission: pendingSubmission,
+                canReplay: pendingSubmission.canReplay(),
+                connected: chat.connected,
+                onRetry: { send(pendingSubmission) },
+                onForget: { updatePending(nil) })
+        }
+    }
+
     private var draftKey: String {
         MobileDraftStore.sessionKey(computerID: computer.id, sessionID: sessionId)
     }
 
-    /// Restores an unsent draft once, without overwriting newer typing.
-    private func restoreDraft() {
-        guard draft.isEmpty, additions.mode == .message,
-              let stored = MobileDraftStore.load(key: draftKey) else { return }
-        draft = stored.text
-        additions.mode = stored.mode
+    private var currentDraft: MobileDraft {
+        MobileDraft(text: draft, mode: additions.mode, attachments: additions.attachments, pending: pendingSubmission)
     }
 
-    /// Debounces one draft write so typing does not touch defaults on every key.
+    private func restoreDraft() {
+        guard !draftLoaded else { return }
+        do {
+            let stored = try MobileDraftStore.load(key: draftKey)
+            draftLoaded = true
+            guard let stored else { return }
+            pendingSubmission = stored.pending
+            guard draft.isEmpty, additions.mode == .message else { return }
+            draft = stored.text
+            additions.restoreAttachments(stored.attachments ?? [])
+            additions.mode = stored.mode
+        } catch {
+            draftStorageError = "无法读取本机草稿，请重新打开对话后重试"
+        }
+    }
+
     private func scheduleDraftSave() {
         draftSaveTask?.cancel()
-        guard !draftFromRecommendation else {
-            MobileDraftStore.clear(key: draftKey)
-            return
-        }
         draftSaveTask = Task {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
@@ -3216,15 +3234,34 @@ struct RemoteChatView: View {
         }
     }
 
-    /// Writes the current draft, clearing the key when the composer is empty.
     private func saveDraftNow() {
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        guard !draftFromRecommendation else {
-            MobileDraftStore.clear(key: draftKey)
-            return
+        var value = currentDraft
+        if draftFromRecommendation && value.pending == nil { value.text = "" }
+        writeDraft(value)
+    }
+
+    @discardableResult
+    private func updatePending(_ submission: MobilePendingSubmission?) -> Bool {
+        var value = currentDraft
+        value.pending = submission
+        guard writeDraft(value) else { return false }
+        pendingSubmission = submission
+        return true
+    }
+
+    @discardableResult
+    private func writeDraft(_ value: MobileDraft) -> Bool {
+        guard draftLoaded else { return false }
+        do {
+            try MobileDraftStore.save(value, key: draftKey)
+            draftStorageError = nil
+            return true
+        } catch {
+            draftStorageError = "无法保存本机草稿，请保留输入并重试"
+            return false
         }
-        MobileDraftStore.save(MobileDraft(text: draft, mode: additions.mode), key: draftKey)
     }
 
     /// Mirrors the running turn into the Dynamic Island and the Lock Screen.
@@ -3242,30 +3279,14 @@ struct RemoteChatView: View {
 
     /// Places the best actionable suggestion in an empty composer once per turn.
     private func applyRecommendation() {
-        guard !chat.running else { return }
+        guard !chat.running, pendingSubmission == nil, !additions.hasAttachments else { return }
         let lastUser = chat.lines.last(where: { $0.role == "user" })?.text
-        if let lastUser, MobileNextPrompts.isEcho(draft, of: lastUser), !draft.isEmpty {
-            draft = ""
-            draftFromRecommendation = false
-            recommendationPrefill = nil
-            MobileDraftStore.clear(key: draftKey)
-        }
         let before = draft
         draft = recommendationDraft.receiving(chat.nextPrompts, draft: draft, lastUserText: lastUser)
         if draft != before {
             recommendationPrefill = draft
             draftFromRecommendation = true
         }
-    }
-
-    /// Drops a restored draft that is exactly the last sent user message.
-    private func reconcileDraftWithHistory() {
-        guard !draft.isEmpty else { return }
-        let current = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let recent = chat.lines.filter { $0.role == "user" }.compactMap(\.text)
-        guard recent.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == current }) else { return }
-        draft = ""
-        MobileDraftStore.clear(key: draftKey)
     }
 
     private func inspectProcess() {

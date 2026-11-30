@@ -8,30 +8,27 @@ import WebKit
 struct DshMobileApp: App {
     @StateObject private var connection = MobileConnection()
     @StateObject private var interactions = MobileInteractionCenter()
+    @ObservedObject private var notifications = MobileNotifications.shared
+    @State private var notificationDestination: MobileNotificationDestination?
+    @State private var notificationRevision = UUID()
+    @State private var notificationError: String?
     @State private var showingLaunch = true
-
-    init() {
-        // Clear drafts written before echo suppression so stale sent text cannot return.
-        let defaults = UserDefaults.standard
-        if defaults.integer(forKey: "mobile.draftMigration") < 2 {
-            MobileDraftStore.clearAll(defaults: defaults)
-            defaults.set(2, forKey: "mobile.draftMigration")
-        }
-    }
 
     var body: some Scene {
         WindowGroup {
             ZStack {
                 Group {
                     if let computer = connection.activeComputer {
-                        RemoteHomeView(connection: connection, computer: computer)
-                            .id(computer.id)
+                        RemoteHomeView(connection: connection, computer: computer,
+                                       notificationDestination: notificationDestination)
+                            .id("\(computer.id)#\(notificationRevision)")
                     } else {
                         RemoteLandingView(connection: connection)
                     }
                 }
                 .overlay {
-                    MobileInteractionOverlay(center: interactions, computer: connection.activeComputer)
+                    MobileInteractionOverlay(center: interactions, computer: connection.activeComputer,
+                                             notificationDestination: notificationDestination)
                 }
                 .environmentObject(interactions)
 
@@ -50,12 +47,54 @@ struct DshMobileApp: App {
                 try? await Task.sleep(for: .seconds(3))
                 withAnimation(.easeOut(duration: 0.2)) { showingLaunch = false }
             }
-            .task(id: connection.activeComputer?.url) {
+            .task(id: connection.activeComputer?.connectionURL) {
                 await interactions.connect(computer: connection.activeComputer)
+            }
+            .onAppear {
+                openNotificationDestination()
+                #if DEBUG
+                let arguments = ProcessInfo.processInfo.arguments
+                if let index = arguments.firstIndex(of: "--dsh-mobile-test-notification"),
+                   arguments.indices.contains(index + 1),
+                   let fields = try? JSONDecoder().decode([String: String].self,
+                                                          from: Data(arguments[index + 1].utf8)),
+                   let route = MobileNotificationDestination(userInfo: fields) {
+                    openNotificationDestination(route)
+                }
+                #endif
+            }
+            .onChange(of: notifications.pendingDestination) { _ in openNotificationDestination() }
+            .onChange(of: connection.activeID) { id in
+                if notificationDestination?.computerID != id { notificationDestination = nil }
+            }
+            .alert("无法打开通知", isPresented: Binding(
+                get: { notificationError != nil },
+                set: { if !$0 { notificationError = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(notificationError ?? "")
             }
             .onOpenURL { connection.connect($0) }
         }
     }
+    private func openNotificationDestination() {
+        guard let destination = notifications.consumeDestination() else { return }
+        openNotificationDestination(destination)
+    }
+
+    private func openNotificationDestination(_ destination: MobileNotificationDestination) {
+        guard let computer = destination.resolve(in: connection.computers) else {
+            notificationError = destination.computerID == nil
+                ? "这条旧通知没有记录来源电脑，请从远程首页打开对应会话。"
+                : "来源电脑已移除，请重新配对后打开对应会话。"
+            return
+        }
+        if connection.activeID != computer.id { connection.select(computer.id) }
+        notificationDestination = destination
+        notificationRevision = UUID()
+    }
+
     #if DEBUG
     private var fixtureColorScheme: ColorScheme? {
         let arguments = ProcessInfo.processInfo.arguments

@@ -27,6 +27,16 @@ final class MobileComposerAdditions: ObservableObject {
         #endif
     }
 
+    /// Removes only attachments whose delivery was confirmed.
+    func removeDelivered(_ ids: Set<UUID>) {
+        attachments.removeAll { ids.contains($0.id) }
+    }
+
+    /// Restores saved attachments with their original identities.
+    func restoreAttachments(_ stored: [MobileDraftAttachment]) {
+        attachments = stored
+    }
+
     func addImage(_ image: UIImage) {
         guard let data = image.jpegData(compressionQuality: 0.8) else {
             error = "无法读取这张照片，请重新选择"
@@ -410,4 +420,50 @@ extension MobileComposerTransport {
         }
     }
 
+}
+
+/// Keeps an unresolved send visible until the original request is confirmed or the user closes it.
+struct MobilePendingSubmissionNotice: View {
+    let submission: MobilePendingSubmission
+    let canReplay: Bool
+    let connected: Bool
+    let onRetry: () -> Void
+    let onForget: () -> Void
+    @State private var confirmingForget = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(submission.awaitingReceipt ? "原消息送达待确认" : "新对话创建待确认")
+                .font(.footnote.weight(.semibold))
+            Text(canReplay
+                 ? (connected ? "重试会使用原消息与附件。" : "连接电脑后可重试原消息。")
+                 : "请先在电脑上核对原操作是否已执行。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                if canReplay {
+                    Button(action: onRetry) {
+                        Text("重试原消息").frame(minWidth: 44, minHeight: 44)
+                    }
+                        .disabled(!connected)
+                        .accessibilityIdentifier("retryOriginalMessage")
+                }
+                Button { confirmingForget = true } label: {
+                    Text("停止跟踪").frame(minWidth: 44, minHeight: 44)
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderless)
+            .controlSize(.regular)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+        .confirmationDialog("停止跟踪原消息？", isPresented: $confirmingForget, titleVisibility: .visible) {
+            Button("停止跟踪", role: .destructive, action: onForget)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("原操作可能已执行。当前草稿会保留，再次发送前请核对电脑上的结果。")
+        }
+    }
 }

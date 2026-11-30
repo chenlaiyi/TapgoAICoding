@@ -43,3 +43,37 @@ enum MobileNotificationText {
         "\(sessionTitle) · 等待批准：\(toolName)"
     }
 }
+
+
+/// A notification carries the saved computer identity, never its pairing link or credentials.
+struct MobileNotificationDestination: Equatable {
+    let computerID: String?
+    let sessionID: String
+    var requestID: String? = nil
+
+    init(computerID: String, sessionID: String, requestID: String? = nil) {
+        self.computerID = computerID
+        self.sessionID = sessionID
+        self.requestID = requestID
+    }
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard let sessionID = userInfo["sessionId"] as? String, !sessionID.isEmpty else { return nil }
+        self.sessionID = sessionID
+        self.computerID = userInfo["computerId"] as? String
+        self.requestID = userInfo["requestId"] as? String
+    }
+
+    var userInfo: [String: String] {
+        var fields = ["sessionId": sessionID]
+        fields["computerId"] = computerID
+        fields["requestId"] = requestID
+        return fields
+    }
+
+    /// Resolves by saved identity even when a different computer is selected or the source uses its relay.
+    func resolve(in computers: [SavedComputer]) -> SavedComputer? {
+        guard let computerID else { return nil }
+        return computers.first { $0.id == computerID }
+    }
+}
