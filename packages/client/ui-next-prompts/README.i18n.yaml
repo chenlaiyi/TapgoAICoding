@@ -3,23 +3,23 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-next-prompts/README.md
 /:
-  en: db9a5a09f8d7336a
-  zh: 648c3c45535e2dd7
+  en: b733a2f5c8a7c904
+  zh: ae94c30fc2803518
 /deepseek-ai-dsh-client-ui-next-prompts:
   en: a5e38b5a9a2295dd
   zh: 994eef1e0653d664
 /deepseek-ai-dsh-client-ui-next-prompts/summary:
-  en: 0787b59808b4e3f8
-  zh: 78234a640499efb1
+  en: 58b03f0e068b37fd
+  zh: 034119551248a5f4
 /deepseek-ai-dsh-client-ui-next-prompts/table-of-contents:
   en: 122f0d41696980b1
   zh: 5423073f383f055d
 /deepseek-ai-dsh-client-ui-next-prompts/use-this-package:
-  en: 4d9e2c9f246765c6
-  zh: c64a133aea096291
+  en: 3c7c1e3a049c94b3
+  zh: c6a16ca1403cfa92
 /deepseek-ai-dsh-client-ui-next-prompts/understand-the-implementation:
-  en: f64479144a98a7ad
-  zh: 7cb07a95d7b4696e
+  en: 2d13b83168f7b838
+  zh: 68b538c92b6d06cf
 /deepseek-ai-dsh-client-ui-next-prompts/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90

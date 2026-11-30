@@ -158,10 +158,13 @@
   margin-top: 8px;
 }
 
-/* Auto-grow anchor: the contenteditable is in normal flow and sets the
-   draft's height; the placeholder rides it absolutely. */
+/* Auto-grow anchor: single-line placeholders ride absolutely over .input;
+   multiline placeholder entries share the grid track so the box grows with
+   wrapped suggestions instead of clipping or overlapping the toolbar row. */
 .grow {
   position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 /* Machine pending dot (adjudicating / submitting). */
@@ -184,6 +187,8 @@
    left pad tightened to 14, and the right pad is 8 here plus .scroll's 4px
    bar inset. */
 .input {
+  grid-area: 1 / 1;
+  min-width: 0;
   box-sizing: border-box;
   /* Docked floor: one 24px line + 4px top pad = 28 content height; 36 leaves
      an 8px breath below the line (the hero keeps its own 52px floor below). */
@@ -241,6 +246,21 @@
   text-overflow: ellipsis;
   pointer-events: none;
   user-select: none;
+}
+
+.placeholder:has([data-composer-placeholder-multiline]) {
+  grid-area: 1 / 1;
+  position: static;
+  min-width: 0;
+  padding: 4px 8px 0 14px;
+  white-space: pre-line;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  text-overflow: clip;
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
 }
 
 .inputDisabled {

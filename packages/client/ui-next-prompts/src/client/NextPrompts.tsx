@@ -12,6 +12,20 @@ export interface NextPromptsInjected {
 }
 
 type Props = Pick<PropsRuntime<'conversation.chat.turnTail'>, 'turn' | 'useProjection' | 'useInput'> & PropsLocale<'nextPrompts'> & InjectFace<NextPromptsInjected>
+type PlaceholderProps = { readonly matched: string } & PropsLocale<'nextPrompts'>
+
+/**
+ * Render the suggested prompt inline inside the empty composer with a Tab acceptance hint.
+ * @param props - matched suggestion text and localized strings.
+ * @returns multiline inline placeholder guidance with Tab-accept metadata.
+ */
+export function NextPromptPlaceholder({ matched, t }: PlaceholderProps) {
+  return <span className={css.inline} data-composer-placeholder-multiline="" data-composer-tab-accept={matched}>
+    {matched}
+    {' '}
+    <kbd className={css.tabHint}>{t('tabHint')}</kbd>
+  </span>
+}
 
 /**
  * Render recommendations only beside the matching completed turn.

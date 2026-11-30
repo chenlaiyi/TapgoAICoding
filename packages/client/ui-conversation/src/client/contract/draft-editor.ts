@@ -113,6 +113,13 @@ export interface ComposerKeyboard {
    */
   recallHistory(direction: 'older' | 'newer'): boolean
   /**
+   * Populate an empty plain draft with an accepted inline suggestion as one undoable edit.
+   * Inside a key command it runs after that editor update, placing the caret at the end.
+   * @param text - non-empty suggested prompt text.
+   * @returns whether the empty plain draft accepted the edit.
+   */
+  acceptDraft(text: string): boolean
+  /**
    * Bind the mounted composer's file action and live intake availability.
    * @param picker - availability query and native file-dialog opener.
    * @returns the unbind disposer.

@@ -416,8 +416,9 @@ describe('history arrow routing', () => {
       const recallHistory = vi.spyOn(shell, 'recallHistory')
       onTestFinished(installDraftKeymap(editor, shell, {
         current: {
-          ...gate, canSteerQueue: false, running: false, steeringAvailable: false, busyEnter: 'queue',
+          ...gate, commandMenuOpen: false, canSteerQueue: false, running: false, steeringAvailable: false, busyEnter: 'queue',
           intakeFiles: () => {}, uploadsPending: false, uploadsHeldText: '', showToast: () => {}, canAcceptDrop: false,
+          readPlaceholderSuggestion: () => null,
         },
       }))
       window.getSelection()?.collapse(root.firstElementChild ?? root, 0)

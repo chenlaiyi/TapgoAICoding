@@ -38,6 +38,8 @@ export interface ComposerKeymapHandlers {
   dismissPopup(): void
   /** Replace the draft with an adjacent recalled prompt when recall applies; true = the arrow is consumed. */
   recallHistory(direction: 'older' | 'newer'): boolean
+  /** Accept an inline placeholder suggestion on unmodified Tab; true = Tab is consumed. */
+  acceptTab?: (() => boolean) | undefined
   /** Whether Enter may submit right now (locked/busy states refuse). */
   canSubmit(): boolean
   /** Plain Enter submits; exactly Ctrl+Enter or Cmd+Enter selects accelerated delivery. */
@@ -287,13 +289,20 @@ export function registerComposerKeymap(editor: LexicalEditor, handlers: Composer
     editor.registerUpdateListener(syncComposition),
     editor.registerCommand(KEY_ARROW_UP_COMMAND, history('up'), COMMAND_PRIORITY_CRITICAL),
     editor.registerCommand(KEY_ARROW_DOWN_COMMAND, history('down'), COMMAND_PRIORITY_CRITICAL),
-    // Tab settles the highlighted completion and passes without one, keeping
-    // native focus traversal; Shift+Tab leaves the menu like Escape whenever it
-    // is open, highlight or not, so the two Tab gestures never disagree about
-    // consuming the draft.
+    // Tab settles the highlighted completion; when no menu item takes it, plain
+    // Tab accepts an active inline placeholder suggestion instead of leaving
+    // focus, and passes otherwise so native focus traversal stays intact.
+    // Shift+Tab leaves an open menu without settling and never accepts a suggestion.
     editor.registerCommand(
       KEY_TAB_COMMAND,
-      event => arrow(event.shiftKey ? 'tabBack' : 'tab')(event),
+      (event) => {
+        if (arrow(event.shiftKey ? 'tabBack' : 'tab')(event)) return true
+        if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
+          || isComposingEvent(event, recentlyComposing)) return false
+        if (handlers.acceptTab?.() !== true) return false
+        event.preventDefault()
+        return true
+      },
       COMMAND_PRIORITY_CRITICAL,
     ),
     editor.registerCommand(KEY_ESCAPE_COMMAND, (event) => {

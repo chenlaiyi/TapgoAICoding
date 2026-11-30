@@ -144,6 +144,47 @@ describe('keymap keydown routing', () => {
     expect(arbitrate).toHaveBeenLastCalledWith('tabBack', false)
   })
 
+  it('accepts an inline placeholder suggestion on unmodified non-composing Tab when arbitration passes', () => {
+    const editor = createEditor({ namespace: 'keymap-tab-accept', onError: (e) => { throw e } })
+    const root = document.createElement('div')
+    root.contentEditable = 'true'
+    document.body.appendChild(root)
+    onTestFinished(() => { editor.setRootElement(null); root.remove() })
+    editor.setRootElement(root)
+    onTestFinished(registerPlainText(editor))
+    const arbitrate = vi.fn<(key: string, composing: boolean) => 'consumed' | 'pick-highlighted' | 'pass'>(() => 'pass')
+    const acceptTab = vi.fn(() => true)
+    onTestFinished(registerComposerKeymap(editor, {
+      arbitrate,
+      space: () => false,
+      dismissPopup: () => {},
+      recallHistory: () => false,
+      acceptTab,
+      canSubmit: () => true,
+      submit: () => {},
+      intakeFiles: () => {},
+      pasteText: () => {},
+    }))
+    expect(fireEvent.keyDown(root, { key: 'Tab', keyCode: 9 })).toBe(false)
+    expect(acceptTab).toHaveBeenCalledTimes(1)
+
+    // Modified and composing Tab bypass inline acceptance.
+    for (const init of [{ shiftKey: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { keyCode: 229 }]) {
+      expect(fireEvent.keyDown(root, { key: 'Tab', ...init })).toBe(true)
+    }
+    expect(acceptTab).toHaveBeenCalledTimes(1)
+
+    // When arbitration handles Tab, inline acceptance does not run.
+    arbitrate.mockReturnValueOnce('pick-highlighted')
+    expect(fireEvent.keyDown(root, { key: 'Tab', keyCode: 9 })).toBe(false)
+    expect(acceptTab).toHaveBeenCalledTimes(1)
+
+    // When acceptTab declines, browser focus traversal stays intact.
+    acceptTab.mockReturnValueOnce(false)
+    expect(fireEvent.keyDown(root, { key: 'Tab', keyCode: 9 })).toBe(true)
+    expect(acceptTab).toHaveBeenCalledTimes(2)
+  })
+
   describe('Home and End', () => {
     function lineBoundaryBench(platform: string) {
       const descriptor = Object.getOwnPropertyDescriptor(navigator, 'platform')

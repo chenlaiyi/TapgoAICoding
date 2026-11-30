@@ -1,5 +1,5 @@
 ---
-description: "Fill the composer from contextual next-prompt buttons without sending."
+description: "Show contextual next-prompt suggestions inline in the desktop composer or as touch buttons on mobile Web without auto-sending."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Display one to three next prompts below the latest completed reply in Web and desktop. Clicking a button fills an empty composer or appends to an existing draft, preserves attachments and inline references, and focuses the composer. The user edits and sends explicitly.
+Show the latest completed reply's next-prompt suggestion inline in muted grey inside the empty desktop composer with a trailing Tab acceptance badge (`Press Tab to accept`), or as tappable buttons below the reply on mobile Web. Pressing Tab (or tapping on mobile Web) fills the composer without sending; the user edits and sends explicitly.
 
 ## Table of Contents
 
@@ -22,12 +22,12 @@ Display one to three next prompts below the latest completed reply in Web and de
 <a id="use-this-package"></a>
 ## Use this package
 
-The Web bundle mounts this browser plugin with the [Host generator](../../session/next-prompts/README.md). Recommendations use the user's language. Buttons wrap at narrow widths, have a 44px minimum touch height, and support keyboard focus and activation. A generation failure displays a compact notice; ordinary typing remains available.
+The Web bundle mounts this browser plugin with the [Host generator](../../session/next-prompts/README.md). Recommendations use the user's language. On desktop, the empty composer displays the suggestion inline in muted grey followed by the localized Tab hint, wraps across multiple lines without clipping, hides immediately when typing, and accepts the text into the draft on unmodified `Tab` while keeping focus in the editor. On mobile Web, buttons wrap at narrow widths, keep a 44px minimum touch height, and display a compact notice on failure.
 
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-The plugin contributes to `conversation.chat.turnTail` and reads the `nextPrompts` projection through the framework. It renders only the matching completed turn. The click callback resolves the displayed Session's retained binding and calls `conversation.input.requestDraftInitialization` with `whenDraftExists: 'append'`; a locked or disposed input refuses the edit. No send operation is called. Unloading removes the slot and locale contribution.
+On desktop, the plugin watches retained Sessions' `nextPrompts` projections and registers `NextPromptPlaceholder` in `conversation.input.placeholder` (priority 50) while the Session is idle and has a ready prompt; the element carries `data-composer-placeholder-multiline` and `data-composer-tab-accept`, which `ui-conversation` expands in place and populates as an undoable draft edit on unmodified `Tab`. On mobile Web, the plugin contributes to `conversation.chat.turnTail` and calls `conversation.input.requestDraftInitialization` with `whenDraftExists: 'append'`. Neither path sends automatically. Unloading removes every observer, slot, and locale contribution.
 
 <a id="model-experience"></a>
 ## Model Experience

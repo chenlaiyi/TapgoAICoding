@@ -288,15 +288,22 @@ export const InputBar = memo(function InputBar({
     if (picked.length > 0) intakeFiles(picked)
   }
 
+  const readPlaceholderSuggestion = (): string | null => {
+    const value = scrollRef.current
+      ?.querySelector<HTMLElement>('[data-composer-placeholder] [data-composer-tab-accept]')
+      ?.dataset.composerTabAccept
+    return value !== undefined && value !== '' ? value : null
+  }
+
   // The keymap handlers read live bar state through this ref so the editor
   // registration survives re-renders without re-arming per keystroke.
   const gate = useRef({
-    locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    locked, machineBusy, commandMenuOpen, canSteerQueue, running, steeringAvailable, busyEnter,
+    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop, readPlaceholderSuggestion,
   })
   gate.current = {
-    locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    locked, machineBusy, commandMenuOpen, canSteerQueue, running, steeringAvailable, busyEnter,
+    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop, readPlaceholderSuggestion,
   }
 
   useEffect(() => {

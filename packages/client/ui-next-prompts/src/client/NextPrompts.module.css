@@ -1,3 +1,18 @@
+.inline { display: inline; }
+.tabHint {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-caption);
+  font-family: inherit;
+  font-size: calc(12px + var(--dsh-content-font-delta-secondary, 0px));
+  line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+  font-weight: 400;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
 .root { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .notice { font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
 .prompts { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }

@@ -2332,3 +2332,53 @@ it('places context usage below the composer and hides it until the activity clos
   expect(view.getByRole('dialog', { name: '上下文已用' })).toBeTruthy()
   expect(view.getByRole('button', { name: '发送消息' })).toBeTruthy()
 })
+
+describe('inline placeholder Tab acceptance', () => {
+  it('accepts an inline placeholder suggestion on Tab without sending and leaves ordinary Tab alone when absent or gated', async () => {
+    const suggestion = '帮我再回一下工单，让华为云技术明确完整 URL。'
+    const live = bench({
+      renderSlotChain: () => (
+        <span data-composer-placeholder-multiline="" data-composer-tab-accept={suggestion}>
+          {suggestion} <kbd>按 Tab 键接受</kbd>
+        </span>
+      ),
+    })
+    const editor = live.view.getByRole('textbox')
+    expect(live.shell.snapshot.draft).toBe('')
+    expect(fireEvent.keyDown(editor, { key: 'Tab', keyCode: 9 })).toBe(false)
+    await act(async () => { await Promise.resolve() })
+    expect(live.shell.snapshot.draft).toBe(suggestion)
+    expect(live.sink).not.toHaveBeenCalled()
+    // Non-empty draft rejects further inline acceptance and returns native Tab traversal.
+    expect(live.shell.acceptDraft('other')).toBe(false)
+    expect(fireEvent.keyDown(editor, { key: 'Tab', keyCode: 9 })).toBe(true)
+    cleanup()
+
+    // Blank suggestion attribute, open command menu, locked bar, attachments, and disposed shell all decline.
+    const blank = bench({
+      renderSlotChain: () => <span data-composer-placeholder-multiline="" data-composer-tab-accept="" />,
+    })
+    expect(fireEvent.keyDown(blank.view.getByRole('textbox'), { key: 'Tab', keyCode: 9 })).toBe(true)
+    expect(blank.shell.acceptDraft('   ')).toBe(false)
+    blank.shell.addAttachments(['att-1' as DraftAttachmentId])
+    expect(blank.shell.acceptDraft(suggestion)).toBe(false)
+    blank.shell.dispose()
+    expect(blank.shell.acceptDraft(suggestion)).toBe(false)
+    cleanup()
+
+    const menuOpen = bench({
+      commandMenuOpen: true,
+      renderSlotChain: () => <span data-composer-placeholder-multiline="" data-composer-tab-accept={suggestion}>{suggestion}</span>,
+    })
+    expect(fireEvent.keyDown(menuOpen.view.getByRole('textbox'), { key: 'Tab', keyCode: 9 })).toBe(true)
+    expect(menuOpen.shell.snapshot.draft).toBe('')
+    cleanup()
+
+    const locked = bench({
+      disabled: true,
+      renderSlotChain: () => <span data-composer-placeholder-multiline="" data-composer-tab-accept={suggestion}>{suggestion}</span>,
+    })
+    expect(fireEvent.keyDown(locked.view.getByRole('textbox'), { key: 'Tab', keyCode: 9 })).toBe(true)
+    expect(locked.shell.snapshot.draft).toBe('')
+  })
+})

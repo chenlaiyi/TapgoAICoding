@@ -30,6 +30,7 @@ export function installDraftKeyboardDismissal(editor: LexicalEditor, destination
 interface DraftViewGate {
   locked: boolean
   machineBusy: boolean
+  commandMenuOpen: boolean
   canSteerQueue: boolean
   running: boolean
   steeringAvailable: boolean
@@ -40,6 +41,8 @@ interface DraftViewGate {
   uploadsHeldText: string
   showToast: (text: string) => void
   canAcceptDrop: boolean
+  /** Active inline suggestion text rendered in this composer's placeholder, or null when absent. */
+  readPlaceholderSuggestion: () => string | null
 }
 
 /**
@@ -140,6 +143,12 @@ export function installDraftKeymap(
     recallHistory: (direction) => {
       if (gate.current.machineBusy || gate.current.locked) return false
       return keyboard.recallHistory(direction)
+    },
+    acceptTab: () => {
+      const g = gate.current
+      if (g.machineBusy || g.locked || g.commandMenuOpen) return false
+      const suggestion = g.readPlaceholderSuggestion()
+      return suggestion !== null && keyboard.acceptDraft(suggestion)
     },
     canSubmit: () => !gate.current.locked && !gate.current.machineBusy,
     submit: (accelerated) => {

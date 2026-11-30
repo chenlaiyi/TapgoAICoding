@@ -563,6 +563,22 @@ export class SessionInputShell implements SessionInput {
     return true
   }
 
+  /**
+   * Populate an empty plain draft with an accepted inline suggestion as one undoable edit.
+   * Inside an editor update (a key command), the write runs in a microtask after that update.
+   * @param text - non-empty suggested prompt text.
+   * @returns whether the empty plain draft accepted the edit.
+   */
+  acceptDraft(text: string): boolean {
+    if (this.disposed || this.core.state.phase !== 'plain'
+      || this.projection.clipboardText !== '' || this.attachmentIds.length > 0 || text.trim() === '') return false
+    this.draftEditor.afterUpdate(() => {
+      this.cancelCommandRestore()
+      this.draftEditor.setDraft(text, true)
+    })
+    return true
+  }
+
   /** Dismiss the popupSelect shell (any interaction outside the box). */
   dismissPopup(): void {
     this.deps.popup?.()?.dismiss()
