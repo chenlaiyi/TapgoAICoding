@@ -52,4 +52,13 @@ describe('desktop locale dictionaries', () => {
     expect(resolveDesktopStartupLocale('ja', ['zh-CN']).id).toBe('ja')
   })
 
+  it('uses Tapgo branding and cross-platform computer copy across all shipped locales', () => {
+    for (const [id, messages] of Object.entries({ en, zh, ja, es, fr, de, ru, pt })) {
+      for (const [key, value] of Object.entries(messages)) {
+        expect(value, `${id}.${key}`).not.toContain('DeepSeek Harness')
+      }
+      expect(messages.mobileLanFallbackDetail, `${id}.mobileLanFallbackDetail`).not.toContain('Mac')
+    }
+  })
+
 })

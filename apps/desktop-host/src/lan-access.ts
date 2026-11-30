@@ -2,7 +2,7 @@
 
 import { networkInterfaces } from 'node:os'
 
-/** LAN HTTP entry the iPhone dials when it is on the same network as this Mac. */
+/** LAN HTTP entry the phone dials when it is on the same network as this computer. */
 export interface LanAccess {
   readonly origin: string
   readonly authority: string
@@ -13,7 +13,14 @@ export interface LanAccess {
 /** Port the LAN entry uses; the relay path keeps its own fixed loopback port. */
 export const LAN_PORT = 19389
 
+const RFC1918_IPV4 = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/u
 const PRIVATE_IPV4 = /^(?:10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/u
+const VIRTUAL_INTERFACE_PREFIXES = [
+  'vethernet', 'wsl', 'hyper-v', 'docker', 'br-', 'veth', 'vmnet', 'vmware', 'virtualbox',
+  'vboxnet', 'npcap', 'bluetooth', 'tailscale', 'zerotier', 'utun', 'awdl', 'llw', 'anpi',
+  'bridge', 'lo', 'local area connection\\*',
+] as const
+const VIRTUAL_INTERFACE = new RegExp(`^(?:${VIRTUAL_INTERFACE_PREFIXES.join('|')})`, 'iu')
 
 /** Normalized IPv4 text of one interface entry, or undefined for other families. */
 function ipv4Of(entry: { family: string | number; address: string }): string | undefined {
@@ -22,21 +29,26 @@ function ipv4Of(entry: { family: string | number; address: string }): string | u
 }
 
 /**
- * Pick the private IPv4 address a phone on the same network can dial.
+ * Pick a routable private IPv4 address a phone on the same network can dial.
+ * Skips link-local APIPA (169.254.x.x) and prefers physical adapters over Windows/macOS virtual adapters.
  * @param interfaces - Network interfaces snapshot, injectable for tests.
- * @returns the first private, non-internal IPv4 address, or undefined when no LAN is up.
+ * @returns the best private, non-internal IPv4 address, or undefined when no LAN is up.
  */
 export function lanAddress(
   interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
 ): string | undefined {
-  for (const entries of Object.values(interfaces)) {
+  let virtualFallback: string | undefined
+  for (const [name, entries] of Object.entries(interfaces)) {
+    const isVirtual = VIRTUAL_INTERFACE.test(name)
     for (const entry of entries ?? []) {
       if (entry.internal) continue
       const address = ipv4Of(entry)
-      if (address !== undefined && PRIVATE_IPV4.test(address)) return address
+      if (address === undefined || !RFC1918_IPV4.test(address)) continue
+      if (!isVirtual) return address
+      virtualFallback ??= address
     }
   }
-  return undefined
+  return virtualFallback
 }
 
 /**

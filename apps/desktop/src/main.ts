@@ -88,7 +88,6 @@ let shuttingDown = false
  * development restart command. The installer handoff has its own before-quit branch.
  */
 let skipQuitConfirmation = false
-let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
 /**
  * Whether the backend has reached ready: false until the first ready, back to
  * false when a restart returns it to starting, frozen during shutdown so a
@@ -109,6 +108,8 @@ if (process.platform === 'darwin' && app.isPackaged && !process.argv.some(arg =>
   mkdirSync(userData, { recursive: true, mode: 0o700 })
   app.setPath('userData', userData)
 }
+
+let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
 
 // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
 // set before ready so the first fatal report already resolves under it.
@@ -1369,9 +1370,13 @@ async function main(): Promise<void> {
           const window = new BrowserWindow({
             width: 420, height: 680, minWidth: 380, minHeight: 640,
             ...(parent === undefined ? {} : { parent }), modal: false, show: false,
+            autoHideMenuBar: true,
+            backgroundColor: chromeFallbackFill(),
+            ...(process.platform === 'win32' ? { icon: applicationIconPath } : {}),
             title: currentDesktopLocale().messages.connectMobileMenu,
             webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
           })
+          if (process.platform === 'win32') window.setMenu(null)
           let checking = false
           const checkConnection = async (): Promise<void> => {
             if (checking || window.isDestroyed()) return

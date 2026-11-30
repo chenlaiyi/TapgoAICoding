@@ -27,6 +27,11 @@ it('generates Japanese NSIS strings from the same files that select packaged lan
   expect(source.match(/^LangString /gmu)).toHaveLength(locales.reduce((count, locale) => count + Object.keys(locale.strings).length, 0))
   const japanese = locales.filter(locale => locale.id === 'ja_JP')
   expect(renderInstallerStrings(japanese)).not.toContain('${LANG_ENGLISH}')
+  for (const locale of locales) {
+    for (const [key, value] of Object.entries(locale.strings)) {
+      expect(value, `${locale.id}.${key}`).not.toContain('DeepSeek Harness')
+    }
+  }
 })
 
 it.each(['en_US', 'zh_CN', 'ja_JP', 'es_ES', 'fr_FR', 'de_DE', 'ru_RU', 'pt_BR'])('rejects a missing %s configuration', (id) => {

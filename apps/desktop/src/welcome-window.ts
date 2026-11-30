@@ -3,17 +3,26 @@ import type { SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
 
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, ipcMain, nativeTheme, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
 import type { DesktopLocale } from './locale.ts'
 import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
+
+function welcomeSymbolColor(dark: boolean): string {
+  return dark ? '#F9FAFB' : '#0F1115'
+}
 
 /**
  * Resolve the fixed-size welcome window's native material and controls.
  * @param platform - operating system hosting Electron.
  * @param locale - shell-owned localized copy.
+ * @param dark - whether the active OS/application theme is dark.
  * @returns sandboxed window options with a locale-only preload.
  */
-export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopLocale): BrowserWindowConstructorOptions {
+export function welcomeWindowOptions(
+  platform: NodeJS.Platform,
+  locale: DesktopLocale,
+  dark = nativeTheme.shouldUseDarkColors,
+): BrowserWindowConstructorOptions {
   return {
     width: 600,
     height: 700,
@@ -33,7 +42,7 @@ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopL
     } as const : {}),
     ...(platform === 'win32' ? {
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: '#00000000', symbolColor: '#0F1115', height: 42 },
+      titleBarOverlay: { color: '#00000000', symbolColor: welcomeSymbolColor(dark), height: 42 },
       backgroundMaterial: 'acrylic',
     } as const : {}),
     webPreferences: {
@@ -59,9 +68,16 @@ let disposeActiveHandlers: (() => void) | undefined
 export async function openWelcomeWindow(locale: DesktopLocale, operations: WelcomeOperations): Promise<BrowserWindow> {
   const options = welcomeWindowOptions(process.platform, locale)
   const window = new BrowserWindow(options)
+  const syncWindowsOverlay = (): void => {
+    if (!window.isDestroyed()) {
+      window.setTitleBarOverlay({ color: '#00000000', symbolColor: welcomeSymbolColor(nativeTheme.shouldUseDarkColors) })
+    }
+  }
+  if (process.platform === 'win32') nativeTheme.on('updated', syncWindowsOverlay)
   disposeActiveHandlers?.()
   let active = true
   const disposeHandlers = (): void => {
+    if (process.platform === 'win32') nativeTheme.removeListener('updated', syncWindowsOverlay)
     if (!active) return
     active = false
     for (const channel of [

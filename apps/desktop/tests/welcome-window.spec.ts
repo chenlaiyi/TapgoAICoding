@@ -7,10 +7,17 @@ const electron = vi.hoisted(() => ({
   create: vi.fn<(options: unknown) => ReturnType<typeof createWindow>>(),
   root: '/desktop-app',
   handlers: new Map<string, (event: unknown, value?: unknown, attributes?: unknown) => Promise<unknown>>(),
+  themeListeners: new Set<() => void>(),
+  shouldUseDarkColors: false,
 }))
 vi.mock('electron', () => ({
   app: { getAppPath: () => electron.root },
   BrowserWindow: vi.fn(function (options: unknown) { return electron.create(options) }),
+  nativeTheme: {
+    get shouldUseDarkColors() { return electron.shouldUseDarkColors },
+    on: (_name: string, listener: () => void) => { electron.themeListeners.add(listener) },
+    removeListener: (_name: string, listener: () => void) => { electron.themeListeners.delete(listener) },
+  },
   ipcMain: {
     handle: (name: string, handler: (event: unknown, value?: unknown, attributes?: unknown) => Promise<unknown>) => {
       if (electron.handlers.has(name)) throw new Error(`duplicate IPC handler: ${name}`)
@@ -33,11 +40,17 @@ function createWindow() {
     isDestroyed: vi.fn().mockReturnValue(false),
     destroy: vi.fn(),
     show: vi.fn(),
+    setTitleBarOverlay: vi.fn(),
     once: vi.fn<(name: string, callback: () => void) => void>(),
   }
 }
 
-beforeEach(() => { electron.create.mockReset(); electron.handlers.clear() })
+beforeEach(() => {
+  electron.create.mockReset()
+  electron.handlers.clear()
+  electron.themeListeners.clear()
+  electron.shouldUseDarkColors = false
+})
 
 const operations = {
   analyticsEnabled: async () => true,
@@ -67,7 +80,9 @@ describe('desktop welcome window', () => {
       expect(options.trafficLightPosition).toEqual({ x: 21, y: 21 })
     } else if (platform === 'win32') {
       expect(options.backgroundMaterial).toBe('acrylic')
-      expect(options.titleBarOverlay).toMatchObject({ height: 42 })
+      expect(options.titleBarOverlay).toMatchObject({ height: 42, symbolColor: '#0F1115' })
+      expect(welcomeWindowOptions('win32', resolveDesktopLocale('zh-CN'), true).titleBarOverlay)
+        .toMatchObject({ height: 42, symbolColor: '#F9FAFB' })
     } else {
       expect(options.backgroundColor).toBe('#FFFFFF')
       expect(options.vibrancy).toBeUndefined()
@@ -178,6 +193,26 @@ describe('desktop welcome window', () => {
     expect(previousStart).not.toHaveBeenCalled()
     current.once.mock.calls[0]![1]()
     expect(electron.handlers.size).toBe(0)
+  })
+
+  it('updates Windows titleBarOverlay symbol color when nativeTheme changes and cleans up on close', async () => {
+    vi.stubGlobal('process', { ...process, platform: 'win32' })
+    try {
+      const window = createWindow()
+      electron.create.mockReturnValue(window)
+      await openWelcomeWindow(resolveDesktopLocale('zh-CN'), operations)
+      expect(electron.themeListeners.size).toBe(1)
+      electron.shouldUseDarkColors = true
+      for (const listener of electron.themeListeners) listener()
+      expect(window.setTitleBarOverlay).toHaveBeenLastCalledWith({ color: '#00000000', symbolColor: '#F9FAFB' })
+      electron.shouldUseDarkColors = false
+      for (const listener of electron.themeListeners) listener()
+      expect(window.setTitleBarOverlay).toHaveBeenLastCalledWith({ color: '#00000000', symbolColor: '#0F1115' })
+      window.once.mock.calls[0]![1]()
+      expect(electron.themeListeners.size).toBe(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('shows the entry after logout only without a separately configured API key', () => {

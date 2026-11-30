@@ -957,8 +957,55 @@ describe('desktop main startup', () => {
     expect(page).toContain('data:image/png;base64,')
     expect(page).toContain(harness.hosts[0]!.mobileUrl)
     expect(harness.windows.at(-1)!.options).toMatchObject({
+      autoHideMenuBar: true,
       webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true },
     })
+  })
+
+  it('opens a menu-free themed pairing window with the Tapgo icon on Windows', async () => {
+    vi.stubGlobal('process', { ...process, platform: 'win32', resourcesPath: 'desktop-test-resources' })
+    harness.app.isPackaged = true
+    harness.nativeTheme.shouldUseDarkColors = true
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.mobileUrl = 'http://192.168.31.88:19389/?token=mobile-test'
+    harness.hosts[0]!.ready.resolve()
+    await harness.navigated.promise
+    let connect: MenuItemConstructorOptions | undefined
+    await vi.waitFor(() => {
+      connect = applicationMenuItems().find(item => item.label === en.connectMobileMenu)
+      expect(connect).toBeDefined()
+    })
+    const setMenu = vi.spyOn(harness.windows[0]!.constructor.prototype as { setMenu: () => void }, 'setMenu')
+    ;(connect!.click as () => void)()
+    await vi.waitFor(() => { expect(harness.windows.at(-1)?.urls[0]).toContain('data:text/html') })
+    expect(harness.windows.at(-1)!.options).toMatchObject({
+      autoHideMenuBar: true,
+      backgroundColor: '#1b1b1c',
+      icon: join('desktop-test-resources', 'icon.png'),
+    })
+    expect(setMenu).toHaveBeenCalledWith(null)
+  })
+
+  it('reads the Windows startup locale cache after setting the Tapgo application name', async () => {
+    vi.stubGlobal('process', { ...process, platform: 'win32' })
+    const root = mkdtempSync(join(tmpdir(), 'dsh-main-win-locale-'))
+    onTestFinished(() => { rmSync(root, { recursive: true, force: true }) })
+    const namedData = join(root, '点点够终端')
+    mkdirSync(join(namedData, 'desktop'), { recursive: true })
+    writeFileSync(join(namedData, 'desktop', 'locale-cache'), 'zh-CN\n')
+    let appName = '@deepseek-ai/dsh-desktop'
+    harness.app.setName.mockImplementation((name: string) => { appName = name })
+    harness.app.getPath.mockImplementation((name: string) => name === 'userData' ? join(root, appName) : join(root, name))
+    vi.spyOn(harness.app, 'getLocale').mockReturnValue('en-US')
+    vi.spyOn(harness.app, 'getPreferredSystemLanguages').mockReturnValue(['en-US'])
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    expect(harness.app.setName).toHaveBeenCalledWith('点点够终端')
+    expect(harness.trays[0]?.setToolTip).toHaveBeenCalledWith(zh.aboutProduct)
+    expect(applicationMenuItems().some(item => item.label === zh.aboutMenu)).toBe(true)
   })
 
   it('uses a separate revocable pairing credential for the public mobile origin', async () => {
