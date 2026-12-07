@@ -3,6 +3,7 @@
  * @module @deepseek-ai/dsh-experimental-computer-use-cua-driver-native
  */
 
+import { release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -84,6 +85,24 @@ Prefer background delivery. A refusal does not authorize a foreground retry. Ver
 
 On macOS, in-process cursor-overlay operations may return facility_unavailable even when screenshots and input work. If no active application is reported, focus is unknown; the presence of another process does not identify what changed it.`
 
+/** Darwin 22 corresponds to macOS 13 Ventura, the minimum OS for prebuilt `@trycua/cua-driver` binaries. */
+const MIN_DARWIN_MAJOR = 22
+
+/**
+ * Whether the host OS satisfies the minimum version required by the prebuilt native Cua Driver binaries.
+ * @param platform - Operating system platform; non-macOS platforms are unrestricted here.
+ * @param kernelRelease - OS kernel release string (Darwin 22+ is macOS 13+).
+ * @returns False on macOS 12 and earlier so startup skips loading incompatible binaries.
+ */
+export function supportsNativeCuaDriverHost(
+  platform: NodeJS.Platform = process.platform,
+  kernelRelease: string = release(),
+): boolean {
+  if (platform !== 'darwin') return true
+  const major = Number.parseInt(kernelRelease, 10)
+  return Number.isNaN(major) || major >= MIN_DARWIN_MAJOR
+}
+
 /**
  * Own one native runtime and expose its catalog through the MCP result adapter.
  * Startup failures roll back every registration. Unload removes tools, aborts
@@ -93,6 +112,7 @@ On macOS, in-process cursor-overlay operations may return facility_unavailable e
  * @returns after native import, runtime creation, and tool discovery complete.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
+  if (!supportsNativeCuaDriverHost()) return
   const lifetime = new AbortController()
   const pending = new Set<Promise<unknown>>()
   let driver: NativeDriver | undefined

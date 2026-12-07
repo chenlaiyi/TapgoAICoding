@@ -169,11 +169,25 @@ function httpsFeedDirectory(value, name) {
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/u, '')}/`
 }
 
+function targetProductionFeedEnvName(target) {
+  return `DOWNLOAD_PROD_FEED_URL_${target.toUpperCase().replace('-', '_')}`
+}
+
+function resolveProductionFeedSetting(env, target) {
+  const targetName = targetProductionFeedEnvName(target)
+  const targetValue = env[targetName]?.trim()
+  if (targetValue !== undefined && targetValue !== '') return { name: targetName, value: targetValue }
+  const sharedValue = env.DOWNLOAD_PROD_FEED_URL?.trim()
+  if (sharedValue !== undefined && sharedValue !== '') return { name: 'DOWNLOAD_PROD_FEED_URL', value: sharedValue }
+  return undefined
+}
+
 /**
  * Resolve the public updater URL and object prefixes for one release target.
  *
  * Production uses the fixed DeepSeek download origin, accepts `DOWNLOAD_PROD_ORIGIN` as a Tapgo compatibility
- * override, and switches to a stable release-asset directory when `DOWNLOAD_PROD_FEED_URL` is set.
+ * override, and switches to a stable release-asset directory when `DOWNLOAD_PROD_FEED_URL` or its target-specific
+ * variant (`DOWNLOAD_PROD_FEED_URL_MAC_X64`, etc.) is set.
  * @param {NodeJS.ProcessEnv} env - Packaging or upload environment.
  * @param {NodeJS.Platform} platform - Target Node.js platform.
  * @param {string} arch - Target Node.js architecture.
@@ -185,12 +199,12 @@ export function resolveDesktopAutoUpdateConfig(env, platform, arch) {
   const environment = resolveDesktopAutoUpdateEnvironment(env)
   const target = resolveDesktopAutoUpdateTarget(platform, arch)
   const deployment = UPDATE_ENVIRONMENTS[environment]
-  const releaseFeed = env.DOWNLOAD_PROD_FEED_URL?.trim()
-  if (releaseFeed !== undefined && releaseFeed !== '') {
+  const releaseFeed = resolveProductionFeedSetting(env, target)
+  if (releaseFeed !== undefined) {
     if (environment !== 'production' || env.DOWNLOAD_PROD_ORIGIN?.trim()) {
-      throw new Error('desktop auto-update: DOWNLOAD_PROD_FEED_URL requires production without DOWNLOAD_PROD_ORIGIN')
+      throw new Error(`desktop auto-update: ${releaseFeed.name} requires production without DOWNLOAD_PROD_ORIGIN`)
     }
-    const publicUrl = httpsFeedDirectory(releaseFeed, 'DOWNLOAD_PROD_FEED_URL')
+    const publicUrl = httpsFeedDirectory(releaseFeed.value, releaseFeed.name)
     return { environment, channel, target, origin: new URL(publicUrl).origin,
       keyPrefix: `dsh-desk/feeds/${target}`, binaryKeyPrefix: `dsh-desk/bin/${target}`, publicUrl }
   }
@@ -233,7 +247,8 @@ export function resolveDesktopAutoUpdateConfig(env, platform, arch) {
  * @throws {Error} When the selected deployment lacks a bucket or valid updater configuration.
  */
 export function resolveDesktopUploadConfig(env, platform, arch) {
-  if (env.DOWNLOAD_PROD_FEED_URL?.trim()) {
+  const target = resolveDesktopAutoUpdateTarget(platform, arch)
+  if (resolveProductionFeedSetting(env, target) !== undefined) {
     throw new Error('desktop auto-update: release-asset feeds require publication through the release host')
   }
   const update = resolveDesktopAutoUpdateConfig(env, platform, arch)

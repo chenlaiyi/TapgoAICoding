@@ -17,6 +17,11 @@ import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as NativeProvider from '../src/index.ts'
 import { catalog, fixture, resetFixture } from './fixtures/cua-driver.ts'
 
+const osMock = vi.hoisted(() => ({ releaseOverride: undefined as string | undefined }))
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>()
+  return { ...actual, release: () => osMock.releaseOverride ?? actual.release() }
+})
 vi.mock('@trycua/cua-driver', async () => import('./fixtures/cua-driver.ts'))
 
 const helperRoots: string[] = []
@@ -385,5 +390,28 @@ describe('Cua Driver native provider', () => {
     expect(ctx.computerUse.providerName).toBe('cua-driver-native')
     expect(fixture.destroys).toBe(0)
     expect(() => ctx.computerUse.register(brandString<ComputerUseProviderName>('replacement'))).toThrow('already registered')
+  })
+
+  it('evaluates macOS 13 minimum Darwin kernel support for prebuilt Cua Driver binaries', () => {
+    expect(NativeProvider.supportsNativeCuaDriverHost('win32', '10.0.19045')).toBe(true)
+    expect(NativeProvider.supportsNativeCuaDriverHost('linux', '6.8.0')).toBe(true)
+    expect(NativeProvider.supportsNativeCuaDriverHost('darwin', '21.6.0')).toBe(false)
+    expect(NativeProvider.supportsNativeCuaDriverHost('darwin', '22.0.0')).toBe(true)
+    expect(NativeProvider.supportsNativeCuaDriverHost('darwin', '24.5.0')).toBe(true)
+    expect(NativeProvider.supportsNativeCuaDriverHost('darwin', 'unknown')).toBe(true)
+  })
+
+  it.skipIf(process.platform !== 'darwin')('skips native Cua Driver startup on macOS 12 and earlier without failing boot', async () => {
+    osMock.releaseOverride = '21.6.0'
+    try {
+      const fiber = ctx.plugin(NativeProvider, { worker: { binaryPath: '/signed/cua-driver', hostBundleId: 'com.example.desktop' } })
+      await fiber
+      expect(fixture.creates).toBe(0)
+      expect(ctx.computerUse.providerName).toBeUndefined()
+      expect(ctx.tools.getAll()).toEqual([])
+      await fiber.dispose()
+    } finally {
+      osMock.releaseOverride = undefined
+    }
   })
 })

@@ -35,16 +35,19 @@ async function prepareElectron({ platform, arch }: DesktopTarget): Promise<strin
   }).trim()
 }
 
-function prepareCli({ platform, arch }: DesktopTarget): void {
+function readElectronMinimumMacOSVersion(): string {
+  return execFileSync('/usr/libexec/PlistBuddy', [
+    '-c', 'Print LSMinimumSystemVersion', join(BUILD_PATHS.electron, 'Electron.app', 'Contents', 'Info.plist'),
+  ], { encoding: 'utf8' }).trim()
+}
+
+function prepareCli({ platform, arch }: DesktopTarget, minimumMacOSVersion?: string): void {
   cpSync(join(import.meta.dirname, 'node-bin'), join(RUNTIME_ROOT, 'bin'), { recursive: true })
   chmodSync(join(RUNTIME_ROOT, 'bin', 'node'), 0o755)
   const cli = join(RUNTIME_ROOT, 'cli')
   prepareDesktopCli(cli, platform)
   if (platform === 'darwin') {
-    const minimumVersion = execFileSync('/usr/libexec/PlistBuddy', [
-      '-c', 'Print LSMinimumSystemVersion', join(BUILD_PATHS.electron, 'Electron.app', 'Contents', 'Info.plist'),
-    ], { encoding: 'utf8' }).trim()
-    prepareCommandLink(cli, arch, minimumVersion)
+    prepareCommandLink(cli, arch, minimumMacOSVersion ?? readElectronMinimumMacOSVersion())
   }
   cpSync(join(import.meta.dirname, '..', 'lib', 'command-manager-entry.js'), join(cli, 'command-manager.js'))
   cpSync(join(import.meta.dirname, 'command-path.ps1'), join(cli, 'command-path.ps1'))
@@ -69,14 +72,15 @@ async function main(): Promise<void> {
   }
   const { pnpm } = await readPrimaryRuntime(join(RUNTIME_ROOT, 'primary-runtime'))
   if (pnpm === undefined) throw new Error('desktop runtime: primary-runtime manifest has no pnpm version')
-  await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'prepare:cli', async () => { prepareCli(target) })
+  const minimumMacOSVersion = target.platform === 'darwin' ? readElectronMinimumMacOSVersion() : undefined
+  await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'prepare:cli', async () => { prepareCli(target, minimumMacOSVersion) })
   const cuaDriver = target.platform === 'darwin'
     ? await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'prepare:cua-worker',
       () => prepareCuaWorker(join(RUNTIME_ROOT, 'cua-driver'), BUILD_PATHS.downloads))
     : undefined
   if (target.platform === 'darwin') {
     await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'prepare:interaction-helper',
-      () => prepareInteractionHelper(join(RUNTIME_ROOT, 'cua-driver'), target.arch))
+      () => prepareInteractionHelper(join(RUNTIME_ROOT, 'cua-driver'), target.arch, minimumMacOSVersion))
   }
   writeFileSync(join(RUNTIME_ROOT, 'versions.json'), `${JSON.stringify({
     schemaVersion: 1,

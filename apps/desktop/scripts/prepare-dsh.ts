@@ -38,6 +38,7 @@ import { desktopRuntimeFileExclusion } from './runtime-file-policy.ts'
 import { verifyWindowsCuaHelper } from './verify-windows-cua-helper.ts'
 import { selectOfficeEngine } from '../../../scripts/libreoffice-packages.mjs'
 import { patchCuaDriverAsarResolution } from './patch-cua-driver-asar.ts'
+import { buildMacOSRequireBuiltin } from './patch-macos-min-version.ts'
 
 const APP_ROOT = resolve(import.meta.dirname, '..')
 const BUILD_PATHS = resolveDesktopTargetBuildPaths()
@@ -155,6 +156,10 @@ async function main(): Promise<void> {
       })
     })
     patchCuaDriverAsarResolution(DSH_OUTPUT_ROOT)
+    if (process.platform === 'darwin' && target.platform === 'darwin') {
+      await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:macos-require-builtin',
+        () => buildMacOSRequireBuiltin(DSH_OUTPUT_ROOT, target.arch, BUILD_PATHS.downloads))
+    }
     writeFileSync(join(DSH_OUTPUT_ROOT, 'package.json'), `${JSON.stringify({
       name: '@deepseek-ai/dsh-desktop-runtime', private: true, version: release.version, type: 'module',
       dependencies: Object.fromEntries(packageSet.packages.map(entry => [entry.name, entry.version])),

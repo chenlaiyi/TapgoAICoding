@@ -192,7 +192,10 @@ export function apply(ctx) {
     manifest.dsh.profile.bundles.push(pluginName)
     writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
     const profilePatch = join(profile, 'cordis.patch.yml')
-    writeFileSync(profilePatch, `${readFileSync(profilePatch, 'utf8')}- id: webserver\n  config:\n    host: 127.0.0.1\n    port: 0\n`)
+    const crossArchOfficeTimeout = process.arch !== runtime.arch
+      ? '- id: office-kit\n  config:\n    timeoutMs: 180000\n'
+      : ''
+    writeFileSync(profilePatch, `${readFileSync(profilePatch, 'utf8')}- id: webserver\n  config:\n    host: 127.0.0.1\n    port: 0\n${crossArchOfficeTimeout}`)
     const ready = await Promise.race([host.start(), new Promise<never>((_, reject) => {
       timer = setTimeout(() => { reject(new Error('desktop runtime: Host readiness exceeded 120 seconds')) }, 120_000)
     })])
@@ -225,9 +228,10 @@ export function apply(ctx) {
     const loadedSkills = await skills.json() as { name: string; bytes: number }[]
     assertOfficeSkillsLoadable(loadedSkills)
     console.log('desktop runtime: packaged Office skills listed and loaded')
+    const conversionTimeoutMs = process.arch !== runtime.arch ? 240_000 : 120_000
     for (const { extension } of inputs) {
       const converted = await fetch(new URL(`/desktop-smoke-office/${extension}`, ready.url), {
-        headers: { cookie }, signal: AbortSignal.timeout(120_000),
+        headers: { cookie }, signal: AbortSignal.timeout(conversionTimeoutMs),
       })
       if (!converted.ok) throw new Error(`desktop runtime: ${extension} conversion failed: ${await converted.text()}`)
       const pdf = Buffer.from(await converted.arrayBuffer())

@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   preparePrimary: vi.fn(),
   extractElectron: vi.fn(),
   commandLink: vi.fn(),
+  cuaWorker: vi.fn(),
+  interactionHelper: vi.fn(),
 }))
 vi.mock('../scripts/desktop-build-paths.mjs', async importOriginal => ({
   ...await importOriginal<typeof import('../scripts/desktop-build-paths.mjs')>(),
@@ -29,6 +31,8 @@ vi.mock('node:child_process', async importOriginal => ({
   execFileSync: (file: string) => file === '/usr/libexec/PlistBuddy' ? '12.0\n' : '24.18.1\n',
 }))
 vi.mock('../scripts/prepare-command-link.ts', () => ({ prepareCommandLink: state.commandLink }))
+vi.mock('../scripts/prepare-cua-worker.ts', () => ({ prepareCuaWorker: state.cuaWorker }))
+vi.mock('../scripts/prepare-interaction-helper.ts', () => ({ prepareInteractionHelper: state.interactionHelper }))
 // The compiled command manager is a build input; all source resource copies use real files.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
@@ -56,6 +60,8 @@ beforeEach(() => {
   state.extractElectron.mockImplementation(async () => {
     if (state.failure === 'electron') throw new Error('Electron extraction failed')
   })
+  state.cuaWorker.mockResolvedValue('0.47.19')
+  state.interactionHelper.mockResolvedValue(undefined)
   state.preparePrimary.mockImplementation(async () => {
     if (state.failure === 'primary') throw new Error('primary preparation failed')
     const root = join(state.root, 'runtime', 'primary-runtime')
@@ -91,10 +97,17 @@ it.each(['mac-arm64', 'mac-x64', 'win-x64'] as const)('prepares %s with one pnpm
   expect(existsSync(join(runtime, 'cli', 'command-path.ps1'))).toBe(true)
   expect(JSON.parse(readFileSync(join(runtime, 'versions.json'), 'utf8'))).toEqual({
     schemaVersion: 1, node: '24.18.1', pnpm: '11.7.0',
+    ...windows ? {} : { cuaDriver: '0.47.19' },
   })
   expect(state.preparePrimary).toHaveBeenCalledWith({ deferSmoke: windows })
-  if (windows) expect(state.commandLink).not.toHaveBeenCalled()
-  else expect(state.commandLink).toHaveBeenCalledWith(join(runtime, 'cli'), target === 'mac-arm64' ? 'arm64' : 'x64', '12.0')
+  if (windows) {
+    expect(state.commandLink).not.toHaveBeenCalled()
+    expect(state.interactionHelper).not.toHaveBeenCalled()
+  } else {
+    const arch = target === 'mac-arm64' ? 'arm64' : 'x64'
+    expect(state.commandLink).toHaveBeenCalledWith(join(runtime, 'cli'), arch, '12.0')
+    expect(state.interactionHelper).toHaveBeenCalledWith(join(runtime, 'cua-driver'), arch, '12.0')
+  }
 })
 
 it.each([

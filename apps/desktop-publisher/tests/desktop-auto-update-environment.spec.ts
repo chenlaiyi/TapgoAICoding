@@ -24,6 +24,13 @@ describe('desktop auto-update environment', () => {
       DOWNLOAD_PROD_FEED_URL: config.publicUrl }, 'darwin', 'arm64')).toThrow(/release-asset feeds/u)
     expect(() => resolveDesktopAutoUpdateConfig({ DSH_DESKTOP_AUTO_UPDATE_ENV: 'production',
       DOWNLOAD_PROD_FEED_URL: 'http://example.com/releases/' }, 'darwin', 'arm64')).toThrow(/HTTPS directory/u)
+    const x64 = resolveDesktopAutoUpdateConfig({ DSH_DESKTOP_AUTO_UPDATE_ENV: 'production',
+      DOWNLOAD_PROD_FEED_URL: 'https://github.com/chenlaiyi/TapgoAICoding/releases/download/desktop-feed-arm64/',
+      DOWNLOAD_PROD_FEED_URL_MAC_X64: 'https://github.com/chenlaiyi/TapgoAICoding/releases/download/desktop-feed-x64' },
+    'darwin', 'x64')
+    expect(x64.publicUrl).toBe('https://github.com/chenlaiyi/TapgoAICoding/releases/download/desktop-feed-x64/')
+    expect(() => resolveDesktopUploadConfig({ DSH_DESKTOP_AUTO_UPDATE_ENV: 'production',
+      DOWNLOAD_PROD_FEED_URL_MAC_X64: x64.publicUrl }, 'darwin', 'x64')).toThrow(/release-asset feeds/u)
   })
 
   it.each([undefined, 'test'])('requires a release ID for deployment %s', (deployment) => {

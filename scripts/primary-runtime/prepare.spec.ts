@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { zipSync } from 'fflate'
 import { expect, it } from 'vitest'
-import { downloadPrimaryRuntimeAsset, primaryRuntimePayloadDigest, prunePnpmForeignNativePackages, smokePrimaryRuntime, unpackPrimaryRuntimeWheel } from './prepare.ts'
+import { downloadPrimaryRuntimeAsset, primaryRuntimeNodeVersion, primaryRuntimePayloadDigest, prunePnpmForeignNativePackages, smokePrimaryRuntime, unpackPrimaryRuntimeWheel } from './prepare.ts'
 import lock from './lock.json' with { type: 'json' }
 
 it('covers every SDK wheel target with the shared interpreter lock', () => {
@@ -130,6 +130,13 @@ it('rejects library files requiring an unsupported installation scheme', async (
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+it('resolves per-target Node overrides for macOS 12 compatibility while keeping other targets on the shared Node version', () => {
+  expect(primaryRuntimeNodeVersion('mac-arm64', lock)).toBe('22.23.5')
+  expect(primaryRuntimeNodeVersion('mac-x64', lock)).toBe('22.23.5')
+  expect(primaryRuntimeNodeVersion('win-x64', lock)).toBe(lock.nodeVersion)
+  expect(primaryRuntimeNodeVersion('linux-x64', lock)).toBe(lock.nodeVersion)
 })
 
 it('gives Python-only payloads a distinct identity', () => {
