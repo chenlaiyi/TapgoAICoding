@@ -1,3 +1,4 @@
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
@@ -14,6 +15,7 @@ describe('MCP result callback adaptation', () => {
   it.each([false, true])('preserves canonical results while selecting structured model content (%s)', async (includeStructuredContent) => {
     const ctx = new Context()
     try {
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
@@ -57,6 +59,7 @@ describe('MCP result callback adaptation', () => {
     'rejects invalid external results before exposing content (%j)', async (invalid) => {
       const ctx = new Context()
       try {
+        await ctx.plugin(PersistedSessionDataService)
         await ctx.plugin(SessionProjectionRegistry)
         await ctx.plugin(SystemPrompt)
         await ctx.plugin(ToolRuntime)
@@ -86,6 +89,7 @@ describe('MCP result callback adaptation', () => {
   ] as const)('classifies %s as an McpToolError', async (_label, raw, taskRequired, message, code) => {
     const ctx = new Context()
     try {
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)

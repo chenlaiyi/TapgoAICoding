@@ -61,7 +61,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 function modelFixtures(mock: RemoteMock): void {
-  mock.remote.session.modelCatalog.mockResolvedValue(ok({
+  mock.remote.models.catalog.mockResolvedValue(ok({
     default: { provider: 'deepseek-account', model: 'model' },
     routableProviders: ['deepseek-account', 'deepseek-official'], failures: [],
     groups: ['deepseek-account', 'deepseek-official'].map(id => ({ id, name: id, models: [{ id: 'model', name: 'Model' }] })),

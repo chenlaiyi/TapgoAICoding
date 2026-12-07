@@ -8,6 +8,7 @@
     "src"
   ],
   "references": [
+    { "path": "../../packages/boot/remote-config" },
     { "path": "../../packages/host/authentication-desktop" },
     { "path": "../../packages/host/authentication-token" },
     { "path": "../../vendor/cordis" },

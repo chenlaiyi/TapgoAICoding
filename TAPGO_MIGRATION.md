@@ -1,6 +1,12 @@
 # 点点够终端 Desktop 升级记录
 
-本项目最初以 DeepSeek Harness `0.1.7-rc.2` 源码取代旧版 SwiftUI 与 Codex app-server 实现，现已将源码更新至上游预览版 `0.2.3-alpha.3`（[发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.3)）。应用沿用 `com.tapgo.aicoding`，公开版本及安装包以 [GitHub Releases](https://github.com/chenlaiyi/TapgoAICoding/releases) 为准；旧版源码保留在 Git 标签 `v0.5.319`。
+本项目最初以 DeepSeek Harness `0.1.7-rc.2` 源码取代旧版 SwiftUI 与 Codex app-server 实现，现已将源码更新至上游预览版 `0.2.3-alpha.4`（[发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.4)）。应用沿用 `com.tapgo.aicoding`，公开版本及安装包以 [GitHub Releases](https://github.com/chenlaiyi/TapgoAICoding/releases) 为准；旧版源码保留在 Git 标签 `v0.5.319`。
+
+## 上游 0.2.3-alpha.4
+
+- 模型目录与默认模型初始化拆分为独立 `models` 远程命名空间（`models/catalog`、`models/initializeDefaultModel`），通用设置新增公开的「开发版」（`develop`）更新渠道并与隐藏的「每日构建」（`nightly`）解耦。
+- 目录选择器改为自适应选择与常驻工厂组件，移动远程访问覆盖文件移除旧目录选择器替换项并保留 15 秒 WebSocket 心跳配置；新增 `@deepseek-ai/dsh-remote-config` 远程配置与工具远程执行环境支持。
+- 引入会话自动续跑可选扩展（`session-auto-resume`）、IM Telegram 适配器与状态存储、`pi-ai` 1.8.0、会话数据结构 v2 与 macOS Computer Use 前台用户输入仲裁，并保留 Tapgo 手机配对、局域网/中继接入、Live Activity、Next Prompts 与 DeepSeek API Key 余额查询。
 
 ## 上游 0.2.3-alpha.3
 

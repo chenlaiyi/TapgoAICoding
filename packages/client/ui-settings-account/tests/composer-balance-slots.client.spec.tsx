@@ -32,7 +32,7 @@ it.for(['deepseek-account', 'deepseek-official'])('renders provider funds throug
       projections: { asOfSeq: -1, values: {} }, assistantStream: { revision: 0 },
     })
   })
-  mock.remote.session.modelCatalog.mockResolvedValue(ok({
+  mock.remote.models.catalog.mockResolvedValue(ok({
     default: { provider: 'deepseek-account', model: 'flash' },
     routableProviders: ['deepseek-account', 'deepseek-official'], failures: [],
     groups: ['deepseek-account', 'deepseek-official'].map(id => ({

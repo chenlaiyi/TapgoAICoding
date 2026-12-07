@@ -59,7 +59,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** Services required by account settings; `uiResponsive` owns the desktop introduction's `useMediaQuery` prop. */
 export const inject = [
-  'slots', 'locale', 'remote', 'remote.account', 'remote.session', 'remote.llm', 'theme', 'configForms', 'remoteAccess', 'uiResponsive',
+  'slots', 'locale', 'remote', 'remote.account', 'remote.models', 'remote.llm', 'theme', 'configForms', 'remoteAccess', 'uiResponsive',
   'sessions', 'modelDirectories',
 ]
 /** Register account UI in Desktop and plain Web clients. @param ctx - client plugin context. */
@@ -166,7 +166,7 @@ export function apply(ctx: Context): void {
         ctx.emit('account-ui/change', snapshot, reset)
         if (initialize) void (async () => {
           try {
-            const initialized = await ctx.remote.session.initializeDefaultModel()
+            const initialized = await ctx.remote.models.initializeDefaultModel()
             if (!initialized.ok) console.error('[deepseek-account] default model initialization failed', { reason: 'refused' })
           } catch (_error) {
             console.error('[deepseek-account] default model initialization failed', { reason: 'disconnected' })
