@@ -65,4 +65,15 @@ final class MobileComposerStateTests: XCTestCase {
         XCTAssertEqual(state.imageLimits.maxImageDimension, 2_048)
     }
 
+    func testContinuationEndingRestoresUpdatesAndClears() {
+        var state = MobileComposerState()
+        XCTAssertNil(state.continuationEnding)
+        state.restore(["asOfSeq": 10, "values": ["conversationContinuation": 9]])
+        XCTAssertEqual(state.continuationEnding, 9)
+        state.consume(["seq": 11, "changes": [["key": "conversationContinuation", "val": NSNull()]]])
+        XCTAssertNil(state.continuationEnding)
+        state.restore(["asOfSeq": 10, "values": ["conversationContinuation": 9]])
+        XCTAssertNil(state.continuationEnding)
+    }
+
 }

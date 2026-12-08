@@ -11,10 +11,14 @@ struct MobileComposerState {
     private(set) var goalRoundsStarted: Int?
     private(set) var goalMaxRounds: Int?
     private(set) var imageLimits = MobileImageLimits.fallback
+    /// Ending sequence of a failed turn eligible for empty-prompt continuation, or nil.
+    private(set) var continuationEnding: Int?
+
+    private static let supportedKeys = ["plan", "goal", "title", "imageLimits", "conversationContinuation"]
 
     mutating func restore(_ baseline: [String: Any]) {
         guard let seq = baseline["asOfSeq"] as? Int, let values = baseline["values"] as? [String: Any] else { return }
-        for key in ["plan", "goal", "title", "imageLimits"] { replace(key, value: values[key], seq: seq) }
+        for key in Self.supportedKeys { replace(key, value: values[key], seq: seq) }
     }
 
     mutating func consume(_ frame: [String: Any]) {
@@ -26,23 +30,25 @@ struct MobileComposerState {
     }
 
     private mutating func replace(_ key: String, value: Any?, seq: Int) {
-        guard ["plan", "goal", "title", "imageLimits"].contains(key), seq >= (cuts[key] ?? -1) else { return }
+        guard Self.supportedKeys.contains(key), seq >= (cuts[key] ?? -1) else { return }
         cuts[key] = seq
         let text = value as? String
-        let value = value as? [String: Any]
+        let object = value as? [String: Any]
         switch key {
         case "title": sessionTitle = text.flatMap { $0.isEmpty ? nil : $0 }
         case "plan":
-            planActive = value?["active"] as? Bool ?? false
-            planPending = value?["pending"] as? Bool ?? false
+            planActive = object?["active"] as? Bool ?? false
+            planPending = object?["pending"] as? Bool ?? false
         case "goal":
-            let goal = value?["goal"] as? [String: Any]
+            let goal = object?["goal"] as? [String: Any]
             goalObjective = goal?["objective"] as? String
             goalPhase = goal?["phase"] as? String
-            goalRoundsStarted = value?["roundsStarted"] as? Int
+            goalRoundsStarted = object?["roundsStarted"] as? Int
             goalMaxRounds = goal?["maxGoalRounds"] as? Int
         case "imageLimits":
-            if let value, let limits = MobileImageLimits(wire: value) { imageLimits = limits }
+            if let object, let limits = MobileImageLimits(wire: object) { imageLimits = limits }
+        case "conversationContinuation":
+            continuationEnding = MobileWireValue.int(value)
         default: break
         }
     }

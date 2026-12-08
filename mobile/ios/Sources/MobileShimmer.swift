@@ -6,10 +6,10 @@ private struct ShimmerModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
-    /// The sweep lifts the secondary row text to primary inside the band; the dark appearance needs
-    /// more of the lift to stay visible on a dark background.
+    /// The sweep lifts secondary row text toward high-contrast foreground inside the band; dark mode
+    /// needs a brighter highlight to stay clearly visible against a dark background.
     private var tint: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.6 : 0.9)
+        colorScheme == .dark ? Color.white.opacity(0.92) : Color.primary.opacity(0.82)
     }
 
     func body(content: Content) -> some View {

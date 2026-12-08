@@ -3,5 +3,5 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write mobile/ios/README.md
 /tapgo-ios:
-  en: 677bf772c69f64eb
-  zh: 825e0cf889cedd36
+  en: 4f1d63675cb5187c
+  zh: 40ddb20ad00404a9

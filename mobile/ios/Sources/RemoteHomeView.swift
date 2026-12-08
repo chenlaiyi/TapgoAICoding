@@ -123,6 +123,18 @@ private struct WorkspaceFrame: Decodable {
     }
 }
 
+private struct HomePermission: Identifiable {
+    let id: String
+    let name: String
+    let description: String
+
+    static let defaults: [HomePermission] = [
+        HomePermission(id: "read-only", name: "仅可查看", description: "只能读取，不允许修改文件"),
+        HomePermission(id: "workspace-write", name: "工作区内修改", description: "可修改工作区文件，超出范围需确认"),
+        HomePermission(id: "danger-full-access", name: "完全权限", description: "可访问整台电脑，不再逐项请求批准"),
+    ]
+}
+
 @MainActor
 private final class RemoteSessions: ObservableObject {
     @Published var items: [RemoteSession] = []
@@ -135,6 +147,7 @@ private final class RemoteSessions: ObservableObject {
     @Published var startError: String?
     @Published var models: [ComposerModel] = []
     @Published var defaultModel: String?
+    @Published var permissions: [HomePermission] = HomePermission.defaults
     @Published var funds = MobileBalanceSnapshot()
     var balance: String? { funds.account }
     private var fundsOrigin: String?
@@ -243,6 +256,17 @@ private final class RemoteSessions: ObservableObject {
             }
             guard loadToken == token, fundsOrigin == computer.id else { return false }
             items = value.items.filter { $0.cwd != nil }
+            if #available(iOS 16.1, *) {
+                let digests = items.map { item in
+                    MobileLiveActivityFormatting.SessionEntry(
+                        sessionId: item.sessionId,
+                        title: item.title,
+                        project: item.project,
+                        running: item.running,
+                        updatedAt: item.updatedAt)
+                }
+                MobileLiveActivity.syncHostSessions(computerName: computer.name, sessions: digests)
+            }
             error = nil
             consecutiveFailures = 0
             transportUnreachable = false
@@ -263,7 +287,7 @@ private final class RemoteSessions: ObservableObject {
             consecutiveFailures += 1
             if !quietly || consecutiveFailures >= 2 {
                 lastConnectedAt = nil
-                self.error = "无法读取这台 Mac 的对话：\(error.localizedDescription)"
+                self.error = "无法读取这台电脑的对话：\(error.localizedDescription)"
             }
             return false
         }
@@ -364,9 +388,18 @@ private final class RemoteSessions: ObservableObject {
     }
 
     private func loadComposerSettings(session: URLSession, origin: URL, computerID: String) async {
-        if let catalog = try? await rpc(session: session, origin: origin,
-                                        method: "session/modelCatalog", args: [:]) {
+        let modelCatalog: [String: Any]?
+        if let catalog = try? await rpc(session: session, origin: origin, method: "models/catalog", args: [:]) {
+            modelCatalog = catalog
+        } else {
+            modelCatalog = try? await rpc(session: session, origin: origin, method: "session/modelCatalog", args: [:])
+        }
+        if let catalog = modelCatalog {
             applyModelCatalog(catalog)
+        }
+        if let permCatalog = try? await rpc(session: session, origin: origin,
+                                            method: "permissionPresets/catalog", args: [:]) {
+            applyPermissionCatalog(permCatalog)
         }
         let revision = UUID()
         balanceRevision = revision
@@ -377,6 +410,64 @@ private final class RemoteSessions: ObservableObject {
         }
         guard revision == balanceRevision, fundsOrigin == computerID else { return }
         funds = value
+    }
+
+    /// Refreshes only the balance snapshot for the selected model provider without reloading all sessions.
+    /// - Parameters:
+    ///   - computer: paired computer to query.
+    ///   - provider: model provider id whose balance should be queried.
+    func refreshBalances(computer: SavedComputer, provider: String?) async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--dsh-mobile-test-sessions") { return }
+        #endif
+        guard let origin = URL(string: computer.origin),
+              let pairing = URL(string: computer.connectionURL) else { return }
+        let configuration = URLSessionConfiguration.default
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpShouldSetCookies = true
+        let cookies = await withCheckedContinuation { continuation in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies {
+                continuation.resume(returning: $0)
+            }
+        }
+        for cookie in cookies where cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")) == origin.host {
+            configuration.httpCookieStorage?.setCookie(cookie)
+        }
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let revision = UUID()
+        balanceRevision = revision
+        var value = await MobileBalanceSnapshot.load(provider: provider) { method, args in
+            try await self.rpcValue(session: session, origin: origin, method: method, args: args)
+        }
+        if value.account == nil && value.providers.isEmpty {
+            var pairingRequest = URLRequest(url: pairing)
+            pairingRequest.timeoutInterval = 8
+            if let (_, response) = try? await session.data(for: pairingRequest),
+               (response as? HTTPURLResponse)?.statusCode == 200 {
+                value = await MobileBalanceSnapshot.load(provider: provider) { method, args in
+                    try await self.rpcValue(session: session, origin: origin, method: method, args: args)
+                }
+            }
+        }
+        guard revision == balanceRevision, fundsOrigin == computer.id else { return }
+        funds = value
+    }
+
+    private func applyPermissionCatalog(_ catalog: [String: Any]) {
+        let parsed = (catalog["options"] as? [[String: Any]] ?? []).compactMap { item -> HomePermission? in
+            guard let id = item["value"] as? String else { return nil }
+            let labels: [String: (String, String)] = [
+                "read-only": ("仅可查看", "只能读取，不允许修改文件"),
+                "workspace-write": ("工作区内修改", "可修改工作区文件，超出范围需确认"),
+                "danger-full-access": ("完全权限", "可访问整台电脑，不再逐项请求批准"),
+                "auto": ("自动审核", "由模型审核工具操作，部分操作仍需你确认")
+            ]
+            let display = labels[id]
+            return HomePermission(id: id, name: display?.0 ?? (item["name"] as? String ?? id),
+                                  description: display?.1 ?? (item["description"] as? String ?? ""))
+        }
+        if !parsed.isEmpty { permissions = parsed }
     }
 
     private func applyModelCatalog(_ catalog: [String: Any]) {
@@ -441,11 +532,11 @@ private final class RemoteSessions: ObservableObject {
         throw RemoteError.unavailable
     }
 
-    /// Creates or resumes a Session and submits its saved first message when provided.
-    func start(_ submission: MobilePendingSubmission?, computer: SavedComputer, cwd: String?,
-               permission: String? = nil, model: ComposerModel? = nil, effort: String? = nil,
-               existingSessionID: String? = nil, onCreated: (String) throws -> Void = { _ in },
-               beforeDelivery: () throws -> Void = {}) async -> (RemoteSession?, MobileSendOutcome) {
+    /// Creates or resumes the draft Session and submits its saved first message.
+    func start(_ submission: MobilePendingSubmission, computer: SavedComputer, cwd: String?,
+               permission: String?, model: ComposerModel?, effort: String?, existingSessionID: String?,
+               onCreated: (String) throws -> Void,
+               beforeDelivery: () throws -> Void) async -> (RemoteSession?, MobileSendOutcome) {
         guard !starting, let origin = URL(string: computer.origin),
               let pairing = URL(string: computer.connectionURL) else { return (nil, .notSent) }
         starting = true
@@ -453,13 +544,13 @@ private final class RemoteSessions: ObservableObject {
         defer { starting = false }
         var creating = false
         var attempt = submission
-        attempt?.awaitingReceipt = false
+        attempt.awaitingReceipt = false
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--dsh-mobile-test-sessions"),
            let index = arguments.firstIndex(of: "--dsh-mobile-test-start"),
            arguments.indices.contains(index + 1), arguments[index + 1] == "success" {
-            let id = existingSessionID ?? submission?.requestId ?? UUID().uuidString
+            let id = existingSessionID ?? submission.requestId
             guard (try? onCreated(id)) != nil else { return (nil, .notSent) }
             return (RemoteSession(sessionId: id, cwd: cwd, running: false,
                                  updatedAt: Date().timeIntervalSince1970 * 1000,
@@ -499,7 +590,7 @@ private final class RemoteSessions: ObservableObject {
             if let existingSessionID {
                 sessionId = existingSessionID
             } else {
-                if let submission { createRequest["sessionId"] = submission.requestId }
+                createRequest["sessionId"] = submission.requestId
                 creating = true
                 let created = try await MobileComposerTransport(session: session, origin: origin)
                     .call("session/create", args: ["request": createRequest], timeout: 30)
@@ -510,14 +601,14 @@ private final class RemoteSessions: ObservableObject {
                 try onCreated(id)
                 creating = false
             }
-            if submission?.awaitingReceipt != true, let model {
+            if !submission.awaitingReceipt, let model {
                 var selection: [String: Any] = ["sessionId": sessionId,
                                                 "provider": model.provider, "model": model.model]
                 if let effort { selection["reasoningEffort"] = effort }
                 _ = try await rpc(session: session, origin: origin, method: "session/selectModel",
                                   args: ["request": selection])
             }
-            if submission?.awaitingReceipt != true, let permission {
+            if !submission.awaitingReceipt, let permission {
                 let result = try await rpc(session: session, origin: origin,
                                            method: "commands/execute", args: [
                                             "agentId": sessionId, "line": "/permission \(permission)",
@@ -526,24 +617,22 @@ private final class RemoteSessions: ObservableObject {
                 guard let command = result["result"] as? [String: Any],
                       command["kind"] as? String == "success" else { throw RemoteError.unavailable }
             }
-            if let submission {
-                try await MobileComposerTransport(session: session, origin: origin)
-                    .submit(text: submission.trimmedText, attachments: submission.attachments,
-                            mode: submission.mode, sessionId: sessionId, requestId: submission.requestId) {
-                        try beforeDelivery()
-                        attempt?.awaitingReceipt = true
-                    }
-            }
+            try await MobileComposerTransport(session: session, origin: origin)
+                .submit(text: submission.trimmedText, attachments: submission.attachments,
+                        mode: submission.mode, sessionId: sessionId, requestId: submission.requestId) {
+                    try beforeDelivery()
+                    attempt.awaitingReceipt = true
+                }
             error = nil
             if let model { MobileModelPreference.save(model.id, effort: effort, computerID: computer.id) }
-            let text = submission?.trimmedText ?? ""
+            let text = submission.trimmedText
             return (RemoteSession(sessionId: sessionId, cwd: cwd,
-                                  running: submission != nil, updatedAt: Date().timeIntervalSince1970 * 1000,
+                                  running: true, updatedAt: Date().timeIntervalSince1970 * 1000,
                                   projections: nil, draftTitle: text.isEmpty ? "新对话" : String(text.prefix(40))),
                     .accepted)
         } catch {
-            if attempt?.isUnconfirmed(after: error) == true { return (nil, .unconfirmed) }
-            if creating, submission != nil {
+            if attempt.isUnconfirmed(after: error) { return (nil, .unconfirmed) }
+            if creating {
                 if case MobileComposerFailure.hostRejected(let code, _, _) = error,
                    !code.hasPrefix("gateway/") {
                     startError = "无法创建对话：\(error.localizedDescription)"
@@ -558,8 +647,7 @@ private final class RemoteSessions: ObservableObject {
             } else {
                 startError = "无法开始对话，请重试"
             }
-            if submission == nil { self.error = startError }
-            return (nil, attempt?.awaitingReceipt == true ? .rejected : .notSent)
+            return (nil, attempt.awaitingReceipt ? .rejected : .notSent)
         }
     }
 
@@ -656,7 +744,7 @@ private final class RemoteSessions: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .unavailable: return "连接已失效或服务器不可用"
-            case .pairingExpired: return "配对已过期，请从这台 Mac 重新扫码连接"
+            case .pairingExpired: return "配对已过期，请从电脑重新扫码连接"
             case .server(let message): return message
             }
         }
@@ -664,48 +752,78 @@ private final class RemoteSessions: ObservableObject {
 }
 
 struct RemoteHomeView: View {
-    private enum SortMode {
+    private enum SortMode: String {
         case priority
         case project
         case recent
     }
 
+    private enum PendingSettingsSheet {
+        case connect
+        case fullWorkspace
+    }
+
     @ObservedObject var connection: MobileConnection
     let computer: SavedComputer
     var notificationDestination: MobileNotificationDestination? = nil
-    @State private var openedNotification = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sessions = RemoteSessions()
+    @State private var openedNotification = false
     @State private var showingComputers = false
     @State private var showingSettings = false
+    @State private var pendingSettingsSheet: PendingSettingsSheet?
+    @State private var confirmingDisconnectAll = false
+    @State private var notificationDeniedNotice = false
     @AppStorage(MobileNotifications.enabledKey) private var notificationsEnabled = false
     @State private var showingSearch = false
     @State private var search = ""
+    @FocusState private var searchFocused: Bool
+    @State private var runningOnly = false
     @State private var selectedSession: RemoteSession?
     @State private var showingWorkspace = false
     /// Set when the conversation's new-draft button asks for a fresh composer after it closes.
     @State private var pendingNewConversation = false
+    /// Project preselected when opening the new-conversation composer from a project folder row.
+    @State private var newConversationWorkspace: String?
     /// Project groups the reader folded on this visit.
     @State private var collapsedProjects: Set<String> = []
     @State private var renamingSession: RemoteSession?
     @State private var renameDraft = ""
+    @FocusState private var renameFocused: Bool
     @State private var archivingSession: RemoteSession?
     @State private var sessionActionMessage: String?
+    @State private var toastMessage: String?
     @State private var showingNewConversation = false
     @State private var showingFullWorkspace = false
     @State private var showingTopMenu = false
     @State private var showingConnect = false
-    @State private var sortMode: SortMode = .project
-    @State private var recentFirst = false
-    @AppStorage("mobile.openRemoteOnLaunch") private var openRemoteOnLaunch = false
-    @AppStorage("mobile.showContextUsage") private var showContextUsage = false
-    @AppStorage("mobile.followUpQueue") private var followUpQueue = true
+    @AppStorage(MobilePreferences.homeSortModeKey) private var sortModeRaw = SortMode.project.rawValue
+    @AppStorage(MobilePreferences.homeRecentFirstKey) private var recentFirst = false
+    @AppStorage(MobilePreferences.showContextUsageKey) private var showContextUsage = false
+    @AppStorage(MobilePreferences.followUpDeliveryKey) private var followUpDelivery = MobilePromptDelivery.queue.rawValue
+    @AppStorage(MobilePreferences.voiceEngineKey) private var voiceEngineRaw = MobileVoiceEngine.auto.rawValue
+
+    private var sortMode: SortMode {
+        SortMode(rawValue: sortModeRaw) ?? .project
+    }
+
+    private func setSortMode(_ mode: SortMode) {
+        sortModeRaw = mode.rawValue
+        MobileHaptics.selection()
+    }
+
+    private var runningCount: Int {
+        sessions.items.filter(\.running).count
+    }
 
     private var visibleSessions: [RemoteSession] {
-        let filtered = sessions.items.filter {
-            search.isEmpty ||
-            $0.title.localizedCaseInsensitiveContains(search) || $0.project.localizedCaseInsensitiveContains(search)
+        let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = sessions.items.filter { item in
+            if runningOnly && !item.running { return false }
+            return trimmed.isEmpty ||
+                item.title.localizedCaseInsensitiveContains(trimmed) ||
+                item.project.localizedCaseInsensitiveContains(trimmed)
         }
         switch sortMode {
         case .project:
@@ -722,9 +840,10 @@ struct RemoteHomeView: View {
 
     private var projects: [String] {
         guard sortMode == .project else { return [] }
+        let pinnedIDs = Set(sessions.pinnedSessionIds)
         var seen = Set<String>()
         return visibleSessions.compactMap { item in
-            guard let cwd = item.cwd else { return nil }
+            guard !pinnedIDs.contains(item.id), let cwd = item.cwd else { return nil }
             return seen.insert(cwd).inserted ? cwd : nil
         }
     }
@@ -738,20 +857,6 @@ struct RemoteHomeView: View {
             ?? URL(fileURLWithPath: path).lastPathComponent
     }
 
-    /// Opens the notification directly on its paired computer, including sessions outside the loaded list.
-    private func openNotificationSessionIfNeeded() {
-        guard !openedNotification, let route = notificationDestination,
-              route.computerID == computer.id, connection.activeID == computer.id else { return }
-        openedNotification = true
-        if let found = sessions.items.first(where: { $0.sessionId == route.sessionID }) {
-            open(found)
-        } else {
-            open(RemoteSession(sessionId: route.sessionID, cwd: nil, running: false,
-                               updatedAt: Date().timeIntervalSince1970 * 1000,
-                               projections: nil, draftTitle: "对话"))
-        }
-    }
-
     private func open(_ item: RemoteSession) {
         selectedSession = item
         showingWorkspace = true
@@ -760,148 +865,380 @@ struct RemoteHomeView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack {
-                    Button { showingTopMenu.toggle() } label: {
+                HStack(spacing: 8) {
+                    Button {
+                        MobileHaptics.selection()
+                        withAnimation(.snappy(duration: 0.2)) { showingTopMenu.toggle() }
+                    } label: {
                         Image(systemName: "line.3.horizontal")
                             .font(.system(size: 17, weight: .medium))
-                            .frame(width: 38, height: 38)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                             .mobileGlass(in: Circle(), interactive: true)
-                    }
-                    .accessibilityLabel("打开顶部菜单")
-                    Spacer()
-                    Button { showingComputers = true } label: {
-                        VStack(spacing: 2) {
-                            HStack(spacing: 4) {
-                                Text("远程").font(.system(size: 15, weight: .semibold))
-                                Image(systemName: "chevron.down").font(.caption2)
-                            }
-                            HStack(spacing: 5) {
-                                Circle().fill(sessions.lastConnectedAt == nil ? .orange : .green)
-                                    .frame(width: 5, height: 5)
-                                Text(computer.name).lineLimit(1)
-                            }
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
                     }
                     .buttonStyle(.plain)
-                    Spacer()
-                    Button { showingSearch.toggle() } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 17, weight: .medium))
-                            .frame(width: 38, height: 38)
+                    .accessibilityLabel("打开顶部菜单")
+                    Spacer(minLength: 4)
+                    Button {
+                        MobileHaptics.selection()
+                        showingComputers = true
+                    } label: {
+                        VStack(spacing: 2) {
+                            HStack(spacing: 4) {
+                                Text("远程").font(.subheadline.weight(.semibold))
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                            }
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(sessions.lastConnectedAt != nil ? Color.green
+                                          : (sessions.loading ? Color.accentColor : Color.orange))
+                                    .frame(width: 6, height: 6)
+                                Text("\(computer.name)\(computer.usingFallback ? " · 中继" : "")")
+                                    .lineLimit(1)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 4)
+                    Button {
+                        MobileHaptics.selection()
+                        withAnimation(.snappy(duration: 0.2)) { showingSearch.toggle() }
+                    } label: {
+                        Image(systemName: showingSearch ? "xmark" : "magnifyingglass")
+                            .font(.system(size: 16, weight: .medium))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                             .mobileGlass(in: Circle(), interactive: true)
                     }
-                    .accessibilityLabel("搜索")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showingSearch ? "关闭搜索" : "搜索")
                 }
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 18)
-                .frame(height: 62)
-                computerShortcuts
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                if connection.connectedComputers.count > 1 {
+                    computerShortcuts
+                        .padding(.bottom, 4)
+                }
+                if runningCount > 0 || runningOnly {
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { runningOnly.toggle() }
+                            MobileHaptics.selection()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(runningOnly ? Color.white : Color.green)
+                                    .frame(width: 7, height: 7)
+                                Text(runningOnly ? "仅看运行中（\(runningCount)）" : "运行中 \(runningCount)")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                if runningOnly {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                            }
+                            .padding(.horizontal, 13)
+                            .frame(minHeight: 36)
+                            .foregroundStyle(runningOnly ? Color.white : Color.primary)
+                            .background(runningOnly ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: Capsule())
+                            .overlay(
+                                Capsule().stroke(runningOnly ? Color.clear : Color.primary.opacity(0.06), lineWidth: 0.5)
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(MobilePressedButtonStyle())
+                        .accessibilityLabel(runningOnly ? "取消仅看运行中筛选" : "仅查看 \(runningCount) 个运行中的对话")
+                        .accessibilityIdentifier("homeRunningFilter")
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
                 if showingSearch {
-                    TextField("搜索项目或对话", text: $search)
-                        .textFieldStyle(.roundedBorder).padding(.horizontal, 20).padding(.bottom, 8)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("搜索项目或对话", text: $search)
+                                    .font(.subheadline)
+                                    .focused($searchFocused)
+                                    .submitLabel(.search)
+                                if !search.isEmpty {
+                                    Button {
+                                        search = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("清空搜索")
+                                }
+                            }
+                            .padding(.leading, 12)
+                            .padding(.trailing, search.isEmpty ? 12 : 2)
+                            .frame(minHeight: 44)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Button("取消") {
+                                withAnimation(.snappy(duration: 0.2)) { showingSearch = false }
+                                searchFocused = false
+                            }
+                            .font(.subheadline)
+                            .frame(minHeight: 44)
+                        }
+                        if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("找到 \(visibleSessions.count) 条对话")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 6)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if sessions.loading && sessions.items.isEmpty {
-                            ProgressView("正在读取 \(computer.name) 的对话…")
-                                .frame(maxWidth: .infinity).padding(.top, 55)
-                        } else if let error = sessions.error, sessions.items.isEmpty {
-                            emptyState(error, symbol: "wifi.exclamationmark")
-                            Button("重试") { Task { await loadSessions() } }
-                                .frame(maxWidth: .infinity)
-                        } else if visibleSessions.isEmpty {
-                            emptyState(search.isEmpty ? "暂无对话" : "没有匹配的对话",
-                                       symbol: "bubble.left")
-                        }
-                        if let error = sessions.error, !sessions.items.isEmpty {
-                            HStack {
-                                Text(error).font(.caption).foregroundStyle(.orange)
-                                Spacer()
-                                Button("重试") { Task { await loadSessions() } }
-                            }
-                        }
-                        if !pinned.isEmpty {
-                            sectionHeading("置顶")
-                            ForEach(pinned) { item in sessionRow(item, indent: 0) }
-                        }
-                        if !projects.isEmpty { sectionHeading("项目") }
-                        ForEach(projects, id: \.self) { project in
-                            HStack(spacing: 9) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if let connectionError = connection.error {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Text(connectionError).font(.caption).foregroundStyle(.primary)
+                                Spacer(minLength: 4)
                                 Button {
-                                    if collapsedProjects.contains(project) {
-                                        collapsedProjects.remove(project)
-                                    } else {
-                                        collapsedProjects.insert(project)
-                                    }
-                                    MobileProjectCollapseStore.save(collapsedProjects, computerID: computer.id)
+                                    withAnimation(.snappy(duration: 0.18)) { connection.error = nil }
                                 } label: {
-                                    HStack(spacing: 9) {
-                                        Image(systemName: collapsedProjects.contains(project) ? "folder" : "folder.fill")
-                                            .font(.system(size: 15))
-                                            .foregroundStyle(.secondary)
-                                        Text(projectTitle(project)).font(.system(size: 14, weight: .semibold))
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(.secondary)
-                                            .rotationEffect(.degrees(collapsedProjects.contains(project) ? -90 : 0))
-                                        Spacer(minLength: 0)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(collapsedProjects.contains(project)
-                                    ? "展开\(projectTitle(project))"
-                                    : "折叠\(projectTitle(project))")
-                                .accessibilityValue(collapsedProjects.contains(project) ? "已折叠" : "已展开")
-                                Button {
-                                    Task {
-                                        let (session, _) = await sessions.start(nil, computer: computer, cwd: project)
-                                        if let session { open(session) }
-                                    }
-                                } label: {
-                                    Image(systemName: "square.and.pencil")
-                                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
                                         .frame(width: 44, height: 44)
                                         .contentShape(Rectangle())
                                 }
-                                .disabled(sessions.starting)
-                                .accessibilityLabel("在\(projectTitle(project))新建对话")
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("关闭提示")
                             }
-                            .frame(minHeight: 44)
-                            if !collapsedProjects.contains(project) {
-                                ForEach(visibleSessions.filter { $0.cwd == project && !sessions.pinnedSessionIds.contains($0.id) }) { item in
-                                    sessionRow(item, indent: 24)
+                            .padding(.leading, 14)
+                            .padding(.trailing, 4)
+                            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        if sessions.loading && sessions.items.isEmpty {
+                            homeLoadingSkeleton
+                        } else if let error = sessions.error, sessions.items.isEmpty {
+                            emptyState(error, symbol: "wifi.exclamationmark")
+                            Button("重试") { Task { await loadSessions() } }
+                                .buttonStyle(.borderedProminent)
+                                .frame(maxWidth: .infinity)
+                        } else if visibleSessions.isEmpty {
+                            let hasQuery = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            emptyState(runningOnly ? "当前没有运行中的对话" : (hasQuery ? "没有匹配的对话" : "暂无对话"),
+                                       symbol: hasQuery ? "magnifyingglass" : "bubble.left")
+                            if runningOnly {
+                                Button("显示全部对话") {
+                                    withAnimation(.snappy(duration: 0.2)) { runningOnly = false }
+                                }
+                                .buttonStyle(.bordered)
+                                .frame(maxWidth: .infinity)
+                            } else if hasQuery {
+                                Button("清空搜索") {
+                                    search = ""
+                                }
+                                .buttonStyle(.bordered)
+                                .frame(maxWidth: .infinity)
+                            } else {
+                                Button {
+                                    showingNewConversation = true
+                                } label: {
+                                    Label("开始新对话", systemImage: "square.and.pencil")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .frame(maxWidth: .infinity)
+                            }
+                        }
+                        if let error = sessions.error, !sessions.items.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Text(error).font(.caption).foregroundStyle(.primary)
+                                Spacer(minLength: 4)
+                                Button("重试") { Task { await loadSessions() } }
+                                    .font(.caption.weight(.semibold))
+                                    .frame(minHeight: 44)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        if !pinned.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                sectionHeading("置顶")
+                                VStack(spacing: 0) {
+                                    ForEach(Array(pinned.enumerated()), id: \.element.id) { index, item in
+                                        sessionRow(item)
+                                            .padding(.horizontal, 14)
+                                        if index < pinned.count - 1 {
+                                            Divider().padding(.leading, 14)
+                                        }
+                                    }
+                                }
+                                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            }
+                        }
+                        if !projects.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                sectionHeading("项目")
+                                ForEach(projects, id: \.self) { project in
+                                    let projectSessions = visibleSessions.filter {
+                                        $0.cwd == project && !sessions.pinnedSessionIds.contains($0.id)
+                                    }
+                                    let projectRunning = projectSessions.filter(\.running).count
+                                    let collapsed = collapsedProjects.contains(project)
+                                    VStack(spacing: 0) {
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                withAnimation(.snappy(duration: 0.22)) {
+                                                    if collapsed {
+                                                        collapsedProjects.remove(project)
+                                                    } else {
+                                                        collapsedProjects.insert(project)
+                                                    }
+                                                }
+                                                MobileProjectCollapseStore.save(collapsedProjects, computerID: computer.id)
+                                                MobileHaptics.selection()
+                                            } label: {
+                                                HStack(spacing: 8) {
+                                                    Image(systemName: collapsed ? "folder" : "folder.fill")
+                                                        .font(.subheadline)
+                                                        .foregroundStyle(Color.accentColor.opacity(0.88))
+                                                    Text(projectTitle(project))
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .lineLimit(1)
+                                                    Text("\(projectSessions.count)")
+                                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                                        .foregroundStyle(.secondary)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                                                    if collapsed && projectRunning > 0 {
+                                                        HStack(spacing: 4) {
+                                                            Circle().fill(.green).frame(width: 6, height: 6)
+                                                            Text("\(projectRunning) 运行中")
+                                                                .font(.caption2.monospacedDigit())
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                    Spacer(minLength: 4)
+                                                    Image(systemName: "chevron.down")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(.tertiary)
+                                                        .rotationEffect(.degrees(collapsed ? -90 : 0))
+                                                }
+                                                .frame(minHeight: 46)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.995))
+                                            .accessibilityLabel(collapsed
+                                                ? "展开\(projectTitle(project))，共 \(projectSessions.count) 条对话"
+                                                : "折叠\(projectTitle(project))，共 \(projectSessions.count) 条对话")
+                                            .accessibilityValue(collapsed ? "已折叠" : "已展开")
+                                            Button {
+                                                MobileHaptics.selection()
+                                                newConversationWorkspace = project
+                                                showingNewConversation = true
+                                            } label: {
+                                                Image(systemName: "square.and.pencil")
+                                                    .font(.subheadline).foregroundStyle(.secondary)
+                                                    .frame(width: 44, height: 44)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(MobilePressedButtonStyle())
+                                            .accessibilityLabel("在\(projectTitle(project))新建对话")
+                                        }
+                                        .padding(.leading, 14)
+                                        .padding(.trailing, 4)
+                                        if !collapsed && !projectSessions.isEmpty {
+                                            Divider().padding(.leading, 14)
+                                            ForEach(Array(projectSessions.enumerated()), id: \.element.id) { index, item in
+                                                sessionRow(item)
+                                                    .padding(.horizontal, 14)
+                                                if index < projectSessions.count - 1 {
+                                                    Divider().padding(.leading, 14)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                                 }
                             }
                         }
                         if sortMode != .project, !visibleSessions.isEmpty {
-                            sectionHeading(sortMode == .priority ? "优先级" : "最近")
-                            ForEach(visibleSessions.filter { !sessions.pinnedSessionIds.contains($0.id) }) { item in
-                                sessionRow(item, indent: 0)
+                            let unpinned = visibleSessions.filter { !sessions.pinnedSessionIds.contains($0.id) }
+                            if !unpinned.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    sectionHeading(sortMode == .priority ? "优先级" : "最近")
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(unpinned.enumerated()), id: \.element.id) { index, item in
+                                            sessionRow(item)
+                                                .padding(.horizontal, 14)
+                                            if index < unpinned.count - 1 {
+                                                Divider().padding(.leading, 14)
+                                            }
+                                        }
+                                    }
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                }
                             }
                         }
                     }
-                    .padding(.horizontal, 21).padding(.bottom, 25)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 24)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .refreshable { await loadSessions() }
-                homeComposer
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    homeComposer
+                }
             }
-            .background(Color(uiColor: .systemBackground))
+            .animation(.snappy(duration: 0.2), value: runningCount > 0 || runningOnly)
+            .background(Color(uiColor: .systemGroupedBackground))
+            .mobileToast($toastMessage, topPadding: 64)
             .overlay {
                 if showingTopMenu {
                     GeometryReader { geometry in
-                        ZStack(alignment: .top) {
-                            Color.black.opacity(0.13).ignoresSafeArea()
-                                .onTapGesture { showingTopMenu = false }
+                        ZStack(alignment: .topLeading) {
+                            Color.black.opacity(0.14).ignoresSafeArea()
+                                .onTapGesture {
+                                    withAnimation(.snappy(duration: 0.2)) { showingTopMenu = false }
+                                }
+                                .accessibilityLabel("关闭顶部菜单")
+                                .accessibilityAddTraits(.isButton)
                             topMenu
-                                .frame(width: min(280, geometry.size.width - 60))
-                                .padding(.top, 54)
+                                .frame(width: min(286, geometry.size.width - 36))
+                                .padding(.leading, 16)
+                                .padding(.top, 58)
+                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
                 }
             }
+            .animation(.snappy(duration: 0.2), value: showingTopMenu)
             .toolbar(.hidden, for: .navigationBar)
             .task(id: computer.connectionURL) {
                 collapsedProjects = MobileProjectCollapseStore.load(computerID: computer.id)
@@ -918,32 +1255,49 @@ struct RemoteHomeView: View {
                 }
             }
             .sheet(isPresented: $showingComputers) { computerSheet }
-            .sheet(isPresented: $showingSettings) { settingsSheet }
+            .sheet(isPresented: $showingSettings, onDismiss: {
+                guard let next = pendingSettingsSheet else { return }
+                pendingSettingsSheet = nil
+                switch next {
+                case .connect: showingConnect = true
+                case .fullWorkspace: showingFullWorkspace = true
+                }
+            }) { settingsSheet }
             .sheet(isPresented: $showingConnect) { ConnectView(connection: connection) }
             .sheet(item: $renamingSession) { target in
+                let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 NavigationStack {
                     Form {
-                        TextField("对话名称", text: $renameDraft)
+                        Section {
+                            TextField("对话名称", text: $renameDraft)
+                                .focused($renameFocused)
+                                .submitLabel(.done)
+                                .onSubmit { submitHomeRename(target) }
+                        } footer: {
+                            HStack {
+                                Text("名称最多 120 个字符")
+                                Spacer()
+                                Text("\(trimmed.count)/120")
+                                    .monospacedDigit()
+                                    .foregroundStyle(trimmed.count > 120 ? .red : .secondary)
+                            }
+                        }
                     }
                     .navigationTitle("重命名对话")
+                    .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("取消") { renamingSession = nil }
                         }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("保存") {
-                                let title = renameDraft
-                                renamingSession = nil
-                                Task {
-                                    if let message = await sessions.rename(target, to: title, computer: computer) {
-                                        sessionActionMessage = message
-                                    }
-                                }
-                            }
-                            .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("保存") { submitHomeRename(target) }
+                                .disabled(trimmed.isEmpty || trimmed.count > 120)
                         }
                     }
+                    .onAppear { renameFocused = true }
                 }
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
             }
             .confirmationDialog("归档这个对话？", isPresented: Binding(
                 get: { archivingSession != nil },
@@ -986,26 +1340,46 @@ struct RemoteHomeView: View {
                                    title: selected.title, project: selected.project,
                                    onUnauthorized: connection.expireActive,
                                    onNewConversation: { pendingNewConversation = true })
+                        .id(selected.sessionId)
                 }
             }
             .navigationDestination(isPresented: $showingNewConversation) {
-                RemoteNewConversationView(connection: connection, computer: computer, sessions: sessions)
+                RemoteNewConversationView(connection: connection, computer: computer,
+                                          sessions: sessions, initialWorkspace: newConversationWorkspace)
             }
             .onChange(of: showingNewConversation) { visible in
-                if !visible { Task { await loadSessions() } }
+                if !visible {
+                    newConversationWorkspace = nil
+                    Task { await loadSessions() }
+                }
+            }
+            // Returning from the background checks the preferred LAN route and reloads the list immediately.
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    Task {
+                        if computer.usingFallback {
+                            _ = await connection.restorePreferredRouteIfReachable(computer)
+                        }
+                        await loadSessions(quietly: true)
+                    }
+                }
             }
             .onAppear { openNotificationSessionIfNeeded() }
-            // Returning from the background reads the list now instead of waiting for the next poll.
-            .onChange(of: scenePhase) { phase in
-                if phase == .active { Task { await loadSessions(quietly: true) } }
-            }
             // A hidden search must not keep filtering the list after its field closes.
             .onChange(of: showingSearch) { visible in
-                if !visible { search = "" }
+                if visible {
+                    searchFocused = true
+                } else {
+                    searchFocused = false
+                    search = ""
+                }
             }
             // The conversation's new-draft button closes the conversation first, then
             // opens a fresh composer with the previous draft restored by its own store.
             .onChange(of: showingWorkspace) { visible in
+                if !visible {
+                    Task { await loadSessions(quietly: true) }
+                }
                 guard !visible, pendingNewConversation else { return }
                 pendingNewConversation = false
                 // Push the composer after the pop settles so the navigation stack keeps both requests.
@@ -1021,36 +1395,45 @@ struct RemoteHomeView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(connection.computers) { item in
+                    ForEach(connection.connectedComputers) { item in
                         let selected = item.id == computer.id
                         Button {
-                            if !selected { connection.select(item.id) }
+                            if !selected {
+                                MobileHaptics.selection()
+                                connection.select(item.id)
+                            }
                         } label: {
-                            HStack(spacing: 7) {
+                            HStack(spacing: 6) {
                                 Image(systemName: "desktopcomputer")
+                                    .font(.caption.weight(.medium))
                                 Text(item.name)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                    .frame(maxWidth: 220)
+                                    .frame(maxWidth: 200)
                                 if selected {
                                     Image(systemName: "checkmark")
+                                        .font(.caption2.weight(.bold))
                                 }
                             }
-                            .font(.subheadline)
-                            .foregroundStyle(selected ? .primary : .secondary)
+                            .font(.subheadline.weight(selected ? .medium : .regular))
+                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .background(selected ? Color(uiColor: .tertiarySystemFill) : .clear,
+                            .frame(minHeight: 38)
+                            .background(selected ? Color.accentColor.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
                                         in: Capsule())
+                            .overlay(
+                                Capsule().stroke(selected ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 0.5)
+                            )
+                            .frame(minHeight: 44)
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MobilePressedButtonStyle())
                         .accessibilityAddTraits(selected ? [.isSelected] : [])
                         .accessibilityIdentifier("computerShortcut-\(item.id)")
                         .id(item.id)
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 16)
             }
             .onAppear { proxy.scrollTo(computer.id, anchor: .center) }
         }
@@ -1058,114 +1441,185 @@ struct RemoteHomeView: View {
 
     private func sectionHeading(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
-            .padding(.top, 23).padding(.bottom, 8)
+            .padding(.leading, 6)
+            .padding(.top, 6)
+    }
+
+    private var homeLoadingSkeleton: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(0..<3, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(uiColor: .secondarySystemFill))
+                        .frame(width: 130, height: 15)
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(uiColor: .tertiarySystemFill))
+                        .frame(height: 14)
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(uiColor: .tertiarySystemFill))
+                        .frame(width: 210, height: 14)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .mobileSkeletonShimmer(true)
+            }
+        }
+        .padding(.top, 12)
+        .accessibilityLabel("正在读取 \(computer.name) 的对话")
     }
 
     private var topMenu: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            topMenuRow("优先级", symbol: "bell", selected: sortMode == .priority) {
-                sortMode = .priority
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                topMenuRow("优先级", symbol: "bell", selected: sortMode == .priority) {
+                    setSortMode(.priority)
+                }
+                topMenuRow("按项目", symbol: "folder", selected: sortMode == .project) {
+                    setSortMode(.project)
+                }
+                topMenuRow("按时间倒序排列", symbol: "clock.arrow.circlepath", selected: sortMode == .recent) {
+                    setSortMode(.recent)
+                }
+                Divider().padding(.vertical, 6)
+                topMenuRow("项目内按最近排序", symbol: "arrow.up.arrow.down", selected: recentFirst) {
+                    recentFirst.toggle()
+                    MobileHaptics.selection()
+                }
+                .disabled(sortMode != .project)
+                .opacity(sortMode == .project ? 1 : 0.45)
+                Divider().padding(.vertical, 6)
+                Text("管理")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 28).padding(.bottom, 4)
+                topMenuRow("添加连接", symbol: "link") { showingConnect = true }
+                topMenuRow("设置", symbol: "gearshape") { showingSettings = true }
+                Divider().padding(.vertical, 6)
+                Text("可用余额")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 28).padding(.bottom, 2)
+                Text(sessions.balance ?? "—")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .padding(.leading, 28)
+                    .frame(minHeight: 36)
             }
-            topMenuRow("按项目", symbol: "folder", selected: sortMode == .project) {
-                sortMode = .project
-            }
-            topMenuRow("按时间倒序排列", symbol: "clock.arrow.circlepath", selected: sortMode == .recent) {
-                sortMode = .recent
-            }
-            Divider().padding(.vertical, 8)
-            topMenuRow("优先显示最近", symbol: "bubble.left", selected: recentFirst) {
-                recentFirst.toggle()
-            }
-            Divider().padding(.vertical, 8)
-            Text("管理")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 39).padding(.bottom, 4)
-            topMenuRow("添加连接", symbol: "link") { showingConnect = true }
-            topMenuRow("设置", symbol: "gearshape") { showingSettings = true }
-            Divider().padding(.vertical, 8)
-            Text("可用余额")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 39).padding(.bottom, 4)
-            Text(sessions.balance ?? "—")
-                .font(.system(size: 15, weight: .medium))
-                .padding(.leading, 39).frame(height: 37)
+            .padding(12)
         }
-        .padding(12)
-        .mobileGlass(in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: 480)
+        .mobileGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.14), radius: 18, y: 8)
     }
 
     private func topMenuRow(_ title: String, symbol: String, selected: Bool = false,
                             action: @escaping () -> Void) -> some View {
         Button {
-            showingTopMenu = false
+            withAnimation(.snappy(duration: 0.18)) { showingTopMenu = false }
             action()
         } label: {
-            HStack(spacing: 11) {
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 14)
-                } else {
-                    Color.clear.frame(width: 14, height: 1)
-                }
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 14)
+                    .opacity(selected ? 1 : 0)
                 Image(systemName: symbol)
-                    .font(.system(size: 16))
-                    .frame(width: 19)
+                    .font(.subheadline)
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .frame(width: 20)
                 Text(title)
-                    .font(.system(size: 15))
+                    .font(.subheadline.weight(selected ? .medium : .regular))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .frame(height: 42)
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.99))
     }
 
-    private func sessionRow(_ item: RemoteSession, indent: CGFloat) -> some View {
-        Button { open(item) } label: {
-            HStack(spacing: 7) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.title)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+    private func sessionRow(_ item: RemoteSession) -> some View {
+        let relative = MobileRelativeTime.label(updatedAtMs: item.updatedAt)
+        return Button {
+            MobileHaptics.selection()
+            open(item)
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        if isPinned(item) {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Color.accentColor.opacity(0.85))
+                        }
+                        Text(item.title)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    }
                     if showsProjectContext(item) {
                         Text("\(item.project) · \(computer.name)")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
                 if item.running {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
-                        Text("运行中").font(.caption2).foregroundStyle(.secondary)
+                        Text("运行中")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.10), in: Capsule())
                     .accessibilityLabel("正在运行")
+                } else if let relative {
+                    Text(relative)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             .font(.subheadline.weight(.medium))
             .foregroundStyle(.primary)
-            .padding(.leading, indent)
-            .frame(minHeight: 44)
+            .padding(.vertical, 9)
+            .frame(minHeight: 46)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(item.title)，项目 \(item.project)\(item.running ? "，正在运行" : "")")
+        .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.99))
+        .accessibilityLabel("\(item.title)，项目 \(item.project)\(item.running ? "，正在运行" : relative.map { "，\($0)" } ?? "")")
         .contextMenu {
-            Button("重命名") { beginRename(item) }
-            Button(isPinned(item) ? "取消置顶" : "置顶") {
+            Button {
+                beginRename(item)
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button {
                 Task { await togglePinned(item) }
+            } label: {
+                Label(isPinned(item) ? "取消置顶" : "置顶", systemImage: isPinned(item) ? "pin.slash" : "pin")
             }
-            Button("复制会话 ID") {
+            Button {
                 UIPasteboard.general.string = item.sessionId
-                sessionActionMessage = "已复制会话 ID"
+                MobileHaptics.impact(.light)
+                toastMessage = "已复制会话 ID"
+            } label: {
+                Label("复制会话 ID", systemImage: "doc.on.doc")
             }
-            Button("归档…", role: .destructive) { archivingSession = item }
+            Divider()
+            Button(role: .destructive) {
+                archivingSession = item
+            } label: {
+                Label("归档…", systemImage: "archivebox")
+            }
         }
         .accessibilityAction(named: "重命名对话") { beginRename(item) }
         .accessibilityAction(named: isPinned(item) ? "取消置顶" : "置顶") {
@@ -1173,17 +1627,47 @@ struct RemoteHomeView: View {
         }
         .accessibilityAction(named: "复制会话 ID") {
             UIPasteboard.general.string = item.sessionId
+            MobileHaptics.impact(.light)
+            toastMessage = "已复制会话 ID"
         }
         .accessibilityAction(named: "归档对话") { archivingSession = item }
     }
 
+    private func submitHomeRename(_ target: RemoteSession) {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else { return }
+        renamingSession = nil
+        Task {
+            if let message = await sessions.rename(target, to: trimmed, computer: computer) {
+                sessionActionMessage = message
+                MobileHaptics.notify(.error)
+            } else {
+                MobileHaptics.notify(.success)
+                toastMessage = "已更新对话名称"
+            }
+        }
+    }
+
+    /// Opens the notification directly on its paired computer, including sessions outside the loaded list.
+    private func openNotificationSessionIfNeeded() {
+        guard !openedNotification, let route = notificationDestination,
+              route.computerID == computer.id, connection.activeID == computer.id else { return }
+        openedNotification = true
+        if let found = sessions.items.first(where: { $0.sessionId == route.sessionID }) {
+            open(found)
+        } else {
+            open(RemoteSession(sessionId: route.sessionID, cwd: nil, running: false,
+                               updatedAt: Date().timeIntervalSince1970 * 1000,
+                               projections: nil, draftTitle: "对话"))
+        }
+    }
+
     /// Whether this row needs its project and Mac shown as context.
     /// - Parameter item: listed conversation.
-    /// - Returns: true for pinned rows and for titles shared by more than one conversation outside project groups.
+    /// - Returns: true for pinned rows and for flat sort modes where rows are not grouped under project cards.
     private func showsProjectContext(_ item: RemoteSession) -> Bool {
         if isPinned(item) { return true }
-        guard sortMode != .project else { return false }
-        return visibleSessions.filter { $0.title == item.title }.count > 1
+        return sortMode != .project
     }
 
     /// Whether this conversation is currently pinned on the Host.
@@ -1203,8 +1687,13 @@ struct RemoteHomeView: View {
     /// Pins or unpins one conversation and reports a Host refusal.
     /// - Parameter item: conversation to change.
     private func togglePinned(_ item: RemoteSession) async {
-        if let message = await sessions.setPinned(item, pinned: !isPinned(item), computer: computer) {
+        let nextPinned = !isPinned(item)
+        if let message = await sessions.setPinned(item, pinned: nextPinned, computer: computer) {
             sessionActionMessage = message
+            MobileHaptics.notify(.error)
+        } else {
+            MobileHaptics.impact(.light)
+            toastMessage = nextPinned ? "已置顶对话" : "已取消置顶"
         }
     }
 
@@ -1216,6 +1705,10 @@ struct RemoteHomeView: View {
         Task {
             if let message = await sessions.archive(item, stopActivity: stopActivity, computer: computer) {
                 sessionActionMessage = message
+                MobileHaptics.notify(.error)
+            } else {
+                MobileHaptics.notify(.success)
+                toastMessage = "已归档对话"
             }
         }
     }
@@ -1230,222 +1723,371 @@ struct RemoteHomeView: View {
     }
 
     private var homeComposer: some View {
-        HStack(spacing: 9) {
-            Button { showingNewConversation = true } label: {
-                Image(systemName: "plus").font(.system(size: 18))
-                    .frame(width: 26, height: 36)
-            }
-            .accessibilityLabel("新建对话")
-            Button { showingNewConversation = true } label: {
-                Text("向点点够提问")
-                    .font(.system(size: 14))
+        HStack(spacing: 4) {
+            Button {
+                MobileHaptics.selection()
+                showingNewConversation = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("新建对话")
+            Button {
+                MobileHaptics.selection()
+                showingNewConversation = true
+            } label: {
+                Text("向点点够提问")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             .accessibilityLabel("新对话输入框")
-            Button { showingNewConversation = true } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 15, weight: .bold))
+            Button {
+                MobileHaptics.selection()
+                showingNewConversation = true
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(.blue, in: Circle())
+                    .frame(width: 34, height: 34)
+                    .background(Color.accentColor, in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("打开新对话")
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .mobileGlass(in: Capsule())
-        .padding(.horizontal, 16).padding(.bottom, 10)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .mobileGlass(in: Capsule(), interactive: true)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
     private var computerSheet: some View {
         NavigationStack {
             List {
-                Section("已配对的 Mac") {
+                Section("已配对的电脑") {
                     ForEach(connection.computers) { item in
                         Button {
+                            MobileHaptics.selection()
                             connection.select(item.id)
                             showingComputers = false
                         } label: {
-                            HStack {
+                            HStack(spacing: 12) {
                                 Image(systemName: "desktopcomputer")
-                                VStack(alignment: .leading) {
-                                    Text(item.name).font(.headline)
-                                    Text(item.id).font(.caption).foregroundStyle(.secondary)
+                                    .foregroundStyle(item.id == computer.id ? Color.accentColor : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(item.id)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
-                                Spacer()
-                                if item.id == computer.id { Image(systemName: "checkmark") }
+                                Spacer(minLength: 8)
+                                if item.id == computer.id {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Section {
+                    Button {
+                        showingComputers = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            showingConnect = true
+                        }
+                    } label: {
+                        Label("添加新连接", systemImage: "plus.circle")
                     }
                 }
             }
             .navigationTitle("选择电脑")
-            .toolbar { Button("完成") { showingComputers = false } }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingComputers = false }
+                }
+            }
         }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private var settingsSheet: some View {
-        ZStack {
-            Color(red: 0.105, green: 0.105, blue: 0.115).ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    HStack {
-                        Color.clear.frame(width: 43, height: 43)
-                        Spacer()
-                        Text("远程控制").font(.system(size: 18, weight: .semibold))
-                        Spacer()
-                        Button { showingSettings = false } label: {
-                            Image(systemName: "xmark").font(.system(size: 18))
-                                .frame(width: 43, height: 43)
-                                .background(.white.opacity(0.08), in: Circle())
-                        }
-                        .accessibilityLabel("关闭远程控制设置")
-                    }
-                    .padding(.bottom, 4)
-
+        NavigationStack {
+            Form {
+                Section {
                     Button {
+                        pendingSettingsSheet = .fullWorkspace
                         showingSettings = false
-                        showingFullWorkspace = true
                     } label: {
-                        HStack(spacing: 13) {
-                            Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 27)).foregroundStyle(.secondary)
-                            Text("个人资料").font(.system(size: 16, weight: .medium))
+                        HStack(spacing: 12) {
+                            Image(systemName: "safari.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("完整工作区")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("在内置网页中访问终端、配置与账户资料")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
-                        .padding(16).frame(height: 58)
-                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
                     }
+                    .buttonStyle(.plain)
+                }
 
+                Section {
                     Toggle(isOn: $notificationsEnabled) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("完成与审批通知").font(.system(size: 16, weight: .medium))
+                            Text("完成与审批通知")
                             Text("回合完成、等待批准或出错时提醒")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .onChange(of: notificationsEnabled) { enabled in
-                        guard enabled else { return }
+                        guard enabled else {
+                            notificationDeniedNotice = false
+                            return
+                        }
                         Task {
                             if !(await MobileNotifications.shared.requestAuthorization()) {
                                 notificationsEnabled = false
+                                notificationDeniedNotice = true
+                            } else {
+                                notificationDeniedNotice = false
                             }
                         }
                     }
-                    .padding(16)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("账号余额 \(sessions.funds.account ?? "暂不可用")")
-                        ForEach(sessions.funds.accountDetails, id: \.self) { Text($0).font(.caption) }
-                        Text("API 余额 \(sessions.funds.providers["deepseek-official"] ?? "暂不可用")")
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
-
-                    VStack(alignment: .leading, spacing: 13) {
-                        HStack {
-                            Text("连接").foregroundStyle(.secondary)
+                    if notificationDeniedNotice, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "bell.slash")
+                                .foregroundStyle(.orange)
+                            Text("系统通知权限已关闭")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             Spacer()
-                            Button("全部断开") { connection.leave() }
-                                .foregroundStyle(.blue)
-                        }.font(.system(size: 14, weight: .medium)).padding(.horizontal, 15)
-                        VStack(spacing: 0) {
-                            ForEach(connection.computers) { item in
-                                HStack(spacing: 12) {
-                                    Image(systemName: "desktopcomputer")
-                                        .font(.system(size: 22)).foregroundStyle(.secondary)
-                                        .frame(width: 28)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("点点够桌面版").font(.system(size: 12))
-                                            .foregroundStyle(.secondary)
-                                        Text(item.name).font(.system(size: 16, weight: .medium))
-                                        HStack(spacing: 5) {
-                                            Circle().fill(item.id == connection.activeID
-                                                ? (sessions.lastConnectedAt == nil ? .orange : .green) : .gray)
-                                                .frame(width: 7, height: 7)
-                                            Text(item.id == connection.activeID
-                                                ? (sessions.lastConnectedAt == nil ? "连接待确认" : "已连接")
-                                                : "已断开连接")
-                                        }.font(.system(size: 12)).foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 4)
-                                    SavedComputerActions(connection: connection, computer: item)
-                                    Toggle(item.name, isOn: Binding(
-                                        get: { connection.activeID == item.id },
-                                        set: { enabled in
-                                            if enabled { connection.select(item.id) }
-                                            else if connection.activeID == item.id { connection.leave() }
-                                        }
-                                    )).labelsHidden().tint(.green)
-                                }
-                                .padding(.horizontal, 16).frame(height: 78)
-                                if item.id != connection.computers.last?.id {
-                                    Divider().overlay(.white.opacity(0.1)).padding(.leading, 56)
-                                }
+                            Button("打开设置") {
+                                UIApplication.shared.open(settingsURL)
                             }
-                            Divider().overlay(.white.opacity(0.1)).padding(.leading, 56)
-                            Button {
-                                showingSettings = false
-                                showingConnect = true
-                            } label: {
-                                Label("添加连接", systemImage: "plus")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 17).frame(height: 53)
-                            }.foregroundStyle(.blue)
+                            .font(.caption.weight(.medium))
                         }
-                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("连接检查").font(.system(size: 14, weight: .medium))
-                                Text(sessions.lastConnectedAt.map { "上次成功：\($0.formatted(date: .omitted, time: .shortened))" }
-                                     ?? "尚未连通这台 Mac")
-                                    .font(.system(size: 12)).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if sessions.loading { ProgressView().tint(.white) }
-                            Button("检查") { Task { await loadSessions() } }
-                                .disabled(sessions.loading)
-                        }
-                        .padding(16)
-                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
                     }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Toggle("自动打开远程控制", isOn: $openRemoteOnLaunch)
-                            .padding(16)
-                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
-                        Text("打开应用时直接进入远程控制。")
-                            .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 15)
-                    }
-                    VStack(alignment: .leading, spacing: 13) {
-                        Text("编写器").font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.secondary).padding(.horizontal, 15)
-                        VStack(spacing: 0) {
-                            Toggle("显示上下文窗口使用情况", isOn: $showContextUsage).padding(16)
-                            Divider().padding(.leading, 16)
-                            HStack {
-                                Text("后续行为")
-                                Spacer()
-                                Picker("后续行为", selection: $followUpQueue) {
-                                    Text("排队").tag(true)
-                                    Text("立即发送").tag(false)
-                                }
-                                .labelsHidden()
-                                .tint(.gray)
-                            }.padding(16)
-                        }.background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24))
-                    }
-
+                } header: {
+                    Text("通知")
                 }
-                .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 32)
+
+                Section("额度与余额") {
+                    HStack {
+                        Text("账号余额")
+                        Spacer()
+                        Text(sessions.funds.account ?? "暂不可用")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(sessions.funds.accountDetails, id: \.self) { detail in
+                        Text(detail)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("API 余额")
+                        Spacer()
+                        Text(sessions.funds.providers["deepseek-official"] ?? "暂不可用")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section {
+                    ForEach(connection.computers) { item in
+                        let connected = connection.isConnected(item.id)
+                        let isActive = item.id == connection.activeID
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Button {
+                                    if connected && !isActive {
+                                        connection.select(item.id)
+                                        MobileHaptics.selection()
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "desktopcomputer")
+                                            .font(.title3)
+                                            .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                                            .frame(width: 28)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            HStack(spacing: 5) {
+                                                Circle().fill(isActive
+                                                    ? (sessions.lastConnectedAt == nil ? .orange : .green)
+                                                    : (connected ? .green : .gray))
+                                                    .frame(width: 7, height: 7)
+                                                Text(isActive
+                                                    ? (sessions.lastConnectedAt == nil ? "连接待确认" : "当前已连接")
+                                                    : (connected ? "已连接 · 点按切换" : "已断开连接"))
+                                                    .lineLimit(1)
+                                            }
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Toggle(item.name, isOn: Binding(
+                                    get: { connection.isConnected(item.id) },
+                                    set: { enabled in
+                                        connection.setConnected(item.id, enabled: enabled)
+                                    }
+                                ))
+                                .labelsHidden()
+                                .tint(.green)
+                            }
+                            HStack {
+                                Text(item.id)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                SavedComputerActions(connection: connection, computer: item)
+                            }
+                            .padding(.leading, 40)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    Button {
+                        pendingSettingsSheet = .connect
+                        showingSettings = false
+                    } label: {
+                        Label("添加连接", systemImage: "plus")
+                    }
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("连接检查")
+                            Text(sessions.lastConnectedAt.map { "上次成功：\($0.formatted(date: .omitted, time: .shortened))" }
+                                 ?? "尚未连通这台电脑")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if computer.fallbackURL != nil {
+                                Text(computer.usingFallback ? "当前链路：互联网中继" : "当前链路：局域网直连")
+                                    .font(.caption)
+                                    .foregroundStyle(computer.usingFallback ? .orange : .green)
+                            }
+                        }
+                        Spacer()
+                        if sessions.loading { ProgressView() }
+                        Button("检查") {
+                            MobileHaptics.selection()
+                            Task { await loadSessions() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(sessions.loading)
+                    }
+                } header: {
+                    HStack {
+                        Text("连接")
+                        Spacer()
+                        Button("全部断开", role: .destructive) {
+                            confirmingDisconnectAll = true
+                        }
+                        .font(.caption.weight(.medium))
+                        .textCase(nil)
+                    }
+                }
+
+                Section {
+                    Toggle(isOn: $showContextUsage) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("显示上下文窗口使用情况")
+                            Text("开启后在对话页显示当前剩余上下文额度")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Picker("运行中发送", selection: $followUpDelivery) {
+                        Text("排队发送").tag(MobilePromptDelivery.queue.rawValue)
+                        Text("插话发送").tag(MobilePromptDelivery.steer.rawValue)
+                    }
+                    Picker("语音输入引擎", selection: $voiceEngineRaw) {
+                        ForEach(MobileVoiceEngine.allCases, id: \.rawValue) { engine in
+                            Text(engine.title).tag(engine.rawValue)
+                        }
+                    }
+                } header: {
+                    Text("编写器")
+                } footer: {
+                    Text(MobilePreferences.voiceEngine(from: voiceEngineRaw).subtitle)
+                }
+
+                Section {
+                    HStack {
+                        Spacer()
+                        Text("点点够终端 \(appVersionText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            }
+            .navigationTitle("远程控制")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingSettings = false }
+                        .accessibilityLabel("关闭远程控制设置")
+                }
+            }
+            .confirmationDialog("断开所有电脑连接？", isPresented: $confirmingDisconnectAll, titleVisibility: .visible) {
+                Button("全部断开", role: .destructive) {
+                    MobileHaptics.notify(.warning)
+                    showingSettings = false
+                    connection.leave()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("断开后将返回欢迎页，已配对的电脑仍会保留，可随时重新连接。")
             }
         }
-        .foregroundStyle(.white)
-        .preferredColorScheme(.dark)
+    }
+
+    private var appVersionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"
+        return "\(version) (\(build))"
     }
 
     private func emptyState(_ message: String, symbol: String) -> some View {
@@ -1462,6 +2104,7 @@ private struct RemoteNewConversationView: View {
     @ObservedObject var connection: MobileConnection
     let computer: SavedComputer
     @ObservedObject var sessions: RemoteSessions
+    var initialWorkspace: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var inputFocused: Bool
@@ -1476,13 +2119,16 @@ private struct RemoteNewConversationView: View {
     @State private var selectedWorkspace: String?
     @State private var selectedPermission: String?
     @State private var selectedModelID: String?
+    @State private var selectedEffortID: String?
     @State private var showingFullWorkspace = false
     @State private var showingProjectMenu = false
+    @State private var projectSearch = ""
     @State private var showingDirectoryBrowser = false
     @State private var createdSession: RemoteSession?
     @State private var showingCreatedSession = false
     @State private var pendingNewConversation = false
     @StateObject private var voice = MobileVoiceInput()
+    @AppStorage(MobilePreferences.voiceEngineKey) private var voiceEngineRaw = MobileVoiceEngine.auto.rawValue
     @State private var voiceBaseDraft = ""
     @State private var submitting = false
 
@@ -1520,7 +2166,7 @@ private struct RemoteNewConversationView: View {
     /// The level this iPhone last confirmed for the current route, or that route's default.
     private var currentEffort: String? {
         guard let model = currentModel, !model.efforts.isEmpty else { return nil }
-        let stored = MobileModelPreference.readEffort(computerID: computer.id)
+        let stored = selectedEffortID ?? MobileModelPreference.readEffort(computerID: computer.id)
         return model.efforts.first(where: { $0.id == stored })?.id ?? model.defaultEffort
     }
 
@@ -1539,36 +2185,71 @@ private struct RemoteNewConversationView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                conversationChoices
-                    .frame(minHeight: geometry.size.height)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 19, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回远程首页")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("新建对话")
+                        .font(.headline)
+                    Text(computer.name)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            GeometryReader { geometry in
+                ScrollView {
+                    conversationChoices
+                        .frame(minHeight: geometry.size.height)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
         }
         .foregroundStyle(.primary)
-        .background(Color(uiColor: .systemBackground))
+        .background(Color(uiColor: .systemGroupedBackground))
+        .mobileSwipeBackEnabled()
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if voice.recording || voice.starting {
-                recordingComposer
-            } else {
-                composer
+            Group {
+                if voice.recording || voice.starting || voice.finalizing {
+                    recordingComposer
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    composer
+                        .transition(.opacity)
+                }
             }
+            .animation(.snappy(duration: 0.22), value: voice.recording || voice.starting || voice.finalizing)
         }
         .overlay {
             if showingProjectMenu {
                 GeometryReader { geometry in
                     ZStack(alignment: .top) {
-                        Color.black.opacity(0.10).ignoresSafeArea()
-                            .onTapGesture { showingProjectMenu = false }
+                        Color.black.opacity(0.14).ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.snappy(duration: 0.2)) { showingProjectMenu = false }
+                            }
+                            .accessibilityLabel("关闭项目菜单")
+                            .accessibilityAddTraits(.isButton)
                         projectMenu
-                            .frame(width: min(280, geometry.size.width - 62))
-                            .padding(.top, 55)
+                            .frame(width: min(312, geometry.size.width - 36))
+                            .padding(.top, 58)
+                            .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
+        .animation(.snappy(duration: 0.2), value: showingProjectMenu)
         .mobileComposerActions(additions, computer: computer)
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showingDirectoryBrowser) {
@@ -1593,8 +2274,11 @@ private struct RemoteNewConversationView: View {
         .task {
             sessions.startError = nil
             if !draftLoaded {
-                selectedWorkspace = availableWorkspaces.first?.path
+                selectedWorkspace = initialWorkspace ?? availableWorkspaces.first?.path
                 restoreDraft()
+            }
+            voice.onAutoFinalized = { transcript in
+                draft = mergedVoiceDraft(transcript)
             }
             inputFocused = true
         }
@@ -1617,6 +2301,7 @@ private struct RemoteNewConversationView: View {
                 inputFocused = true
             }
         }
+
         .onChange(of: sessions.workspaces.count) { _ in
             if selectedWorkspace == nil, pendingSubmission == nil, createdDraftID == nil {
                 selectedWorkspace = availableWorkspaces.first?.path
@@ -1624,111 +2309,216 @@ private struct RemoteNewConversationView: View {
         }
     }
 
-    private var conversationChoices: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { dismiss() } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 19, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("返回远程首页")
-            .padding(.leading, 17)
-            .padding(.top, 8)
-            Spacer(minLength: 45)
-            VStack(alignment: .leading, spacing: 0) {
-                Menu {
-                    ForEach(connection.computers) { item in
-                        Button(item.name) { connection.select(item.id) }
-                    }
-                } label: {
-                    selectionRow("desktopcomputer", computer.name, selectable: true)
-                }
-                .disabled(submitting)
-                Button {
-                    showingProjectMenu = true
-                    inputFocused = true
-                } label: {
-                    selectionRow("folder", workspaceTitle, selectable: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("选择项目目录")
-                .disabled(submitting || pendingSubmission != nil)
-                selectionRow("laptopcomputer", "在这台 Mac 工作", selectable: false)
-            }
-            .padding(.horizontal, 26)
-            Spacer(minLength: 35)
+    private var selectedPermissionName: String? {
+        guard let selectedPermission else { return nil }
+        return sessions.permissions.first(where: { $0.id == selectedPermission })?.name ?? selectedPermission
+    }
+
+    private var filteredWorkspaces: [RemoteWorkspace] {
+        let needle = projectSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return availableWorkspaces }
+        return availableWorkspaces.filter {
+            $0.title.localizedCaseInsensitiveContains(needle) || $0.path.localizedCaseInsensitiveContains(needle)
         }
     }
 
-    private func selectionRow(_ symbol: String, _ title: String, selectable: Bool) -> some View {
-        HStack(spacing: 15) {
+    private func permissionTint(_ id: String?) -> Color {
+        switch id {
+        case "danger-full-access": return .orange
+        case "read-only": return .green
+        case "auto": return .indigo
+        case "workspace-write": return .accentColor
+        default: return .secondary
+        }
+    }
+
+    private var conversationChoices: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: 24)
+            VStack(alignment: .leading, spacing: 0) {
+                let connectedChoices = connection.connectedComputers.isEmpty ? [computer] : connection.connectedComputers
+                if connectedChoices.count > 1 {
+                    Menu {
+                        ForEach(connectedChoices) { item in
+                            Button {
+                                MobileHaptics.selection()
+                                connection.select(item.id)
+                            } label: {
+                                if item.id == computer.id {
+                                    Label(item.name, systemImage: "checkmark")
+                                } else {
+                                    Text(item.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        selectionRow("desktopcomputer", computer.name, tint: .accentColor, selectable: true)
+                    }
+                    .disabled(submitting)
+                } else {
+                    selectionRow("desktopcomputer", computer.name, tint: .accentColor, selectable: false)
+                }
+                Divider().padding(.leading, 54)
+                Button {
+                    projectSearch = ""
+                    inputFocused = false
+                    MobileHaptics.selection()
+                    withAnimation(.snappy(duration: 0.2)) { showingProjectMenu = true }
+                } label: {
+                    selectionRow("folder.fill", workspaceTitle, tint: .orange, selectable: true)
+                }
+                .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.99))
+                .accessibilityLabel("选择项目目录")
+                .disabled(submitting || pendingSubmission != nil)
+                Divider().padding(.leading, 54)
+                Menu {
+                    ForEach(sessions.permissions) { permission in
+                        Button {
+                            selectedPermission = permission.id
+                            MobileHaptics.selection()
+                        } label: {
+                            if selectedPermission == permission.id {
+                                Label(permission.name, systemImage: "checkmark")
+                            } else {
+                                Text(permission.name)
+                            }
+                        }
+                    }
+                    if selectedPermission != nil {
+                        Divider()
+                        Button("使用电脑默认权限") {
+                            selectedPermission = nil
+                            MobileHaptics.selection()
+                        }
+                    }
+                } label: {
+                    selectionRow(
+                        selectedPermission == nil ? "shield.lefthalf.filled" : "shield.checkered",
+                        selectedPermissionName.map { "权限：\($0)" } ?? "权限：电脑默认",
+                        tint: permissionTint(selectedPermission),
+                        selectable: true
+                    )
+                }
+                .disabled(submitting)
+            }
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 18)
+            Spacer(minLength: 24)
+        }
+    }
+
+    private func selectionRow(_ symbol: String, _ title: String, tint: Color, selectable: Bool) -> some View {
+        HStack(spacing: 12) {
             Image(systemName: symbol)
-                .font(.system(size: 17))
-                .frame(width: 25)
-            Text(title).font(.subheadline.weight(.medium))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(tint)
+                .frame(width: 28, height: 28)
+                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(selectable ? .primary : .secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
             if selectable {
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.tertiary)
             }
-            Spacer(minLength: 0)
         }
-        .foregroundStyle(.secondary)
-        .frame(minHeight: 49)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 50)
         .contentShape(Rectangle())
     }
 
     private var projectMenu: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let list = filteredWorkspaces
+        return VStack(alignment: .leading, spacing: 0) {
+            if availableWorkspaces.count > 6 {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
+                    TextField("筛选项目", text: $projectSearch)
+                        .font(.subheadline)
+                    if !projectSearch.isEmpty {
+                        Button { projectSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空项目筛选")
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, projectSearch.isEmpty ? 10 : 2)
+                .frame(minHeight: 38)
+                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.bottom, 6)
+            }
             Button {
                 chooseWorkspace(nil)
-                showingProjectMenu = false
+                MobileHaptics.selection()
+                withAnimation(.snappy(duration: 0.2)) { showingProjectMenu = false }
             } label: {
                 projectMenuRow("不在项目中工作", symbol: "bubble.left", selected: selectedWorkspace == nil)
             }
             Divider().padding(.vertical, 6)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(availableWorkspaces, id: \.path) { workspace in
-                        Button {
-                            chooseWorkspace(workspace.path)
-                            showingProjectMenu = false
-                        } label: {
-                            projectMenuRow(workspace.title, symbol: "folder",
-                                           selected: selectedWorkspace == workspace.path)
+            if list.isEmpty {
+                Text("没有匹配的项目")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(list, id: \.path) { workspace in
+                            Button {
+                                chooseWorkspace(workspace.path)
+                                MobileHaptics.selection()
+                                withAnimation(.snappy(duration: 0.2)) { showingProjectMenu = false }
+                            } label: {
+                                projectMenuRow(workspace.title, symbol: "folder",
+                                               selected: selectedWorkspace == workspace.path)
+                            }
                         }
                     }
                 }
+                .frame(maxHeight: min(CGFloat(list.count) * 44, 280))
             }
-            .frame(height: min(CGFloat(availableWorkspaces.count) * 43, 300))
             Divider().padding(.vertical, 6)
             Button {
-                showingProjectMenu = false
+                MobileHaptics.selection()
+                withAnimation(.snappy(duration: 0.2)) { showingProjectMenu = false }
                 showingDirectoryBrowser = true
             } label: {
                 projectMenuRow("添加新文件夹", symbol: "plus", selected: false)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.99))
         .padding(12)
-        .mobileGlass(in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .mobileGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.14), radius: 18, y: 8)
     }
 
     private func projectMenuRow(_ title: String, symbol: String, selected: Bool) -> some View {
-        HStack(spacing: 11) {
-            if selected {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 14)
-            } else {
-                Color.clear.frame(width: 14, height: 1)
-            }
-            Image(systemName: symbol).font(.system(size: 16)).frame(width: 19)
-            Text(title).font(.system(size: 15)).lineLimit(1)
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 14)
+                .opacity(selected ? 1 : 0)
+            Image(systemName: symbol)
+                .font(.subheadline)
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .frame(width: 20)
+            Text(title)
+                .font(.subheadline.weight(selected ? .medium : .regular))
+                .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .frame(height: 43)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
     }
 
@@ -1744,7 +2534,8 @@ private struct RemoteNewConversationView: View {
         }
         voiceBaseDraft = draft
         inputFocused = false
-        Task { await voice.start() }
+        let preference = MobilePreferences.voiceEngine(from: voiceEngineRaw)
+        Task { await voice.start(computer: computer, enginePreference: preference) }
     }
 
     /// Keeps typed text ahead of the final dictation transcript.
@@ -1774,82 +2565,150 @@ private struct RemoteNewConversationView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let canSend = (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || additions.hasAttachments)
+            && pendingSubmission == nil && !submitting && !sessions.starting && !additions.importing
+            && (additions.mode != .goal || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        return VStack(alignment: .leading, spacing: 12) {
             MobileComposerAttachmentStrip(additions: additions)
             draftDeliveryFeedback
             if submitting {
-                Text("正在创建对话…")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("newConversationProgress")
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在创建对话…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("newConversationProgress")
+                }
             } else if let voiceError = voice.error {
-                Text(voiceError).font(.footnote).foregroundStyle(.orange)
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.slash.fill").font(.caption).foregroundStyle(.orange)
+                    Text(voiceError).font(.footnote).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Button {
+                        voice.clearError()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭语音提示")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if let error = sessions.startError {
                 HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
                     Text(error).font(.footnote).foregroundStyle(.red)
                         .accessibilityIdentifier("newConversationError")
                     Spacer(minLength: 0)
                     Button { startDraft() } label: {
                         Text("重试")
-                            .font(.footnote)
-                            .frame(minWidth: 44, minHeight: 44)
+                            .font(.footnote.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 36)
                             .contentShape(Rectangle())
                     }
                     .disabled(pendingSubmission != nil)
                     .accessibilityIdentifier("newConversationRetry")
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            TextField("向点点够提问", text: $draft, axis: .vertical)
-                .lineLimit(1...4)
+            if additions.mode == .goal && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && additions.hasAttachments {
+                Text("目标模式需要填写文字描述才能发送")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            TextField(additions.mode == .goal ? "输入你想持续推进的目标…" : "向点点够提问", text: $draft, axis: .vertical)
+                .lineLimit(1...6)
                 .font(.subheadline)
                 .focused($inputFocused)
                 .submitLabel(.send)
                 .onSubmit { startDraft() }
                 .disabled(submitting)
                 .accessibilityIdentifier("newConversationInput")
-            composerToolbar
+            composerToolbar(canSend: canSend)
         }
-        .padding(.horizontal, 17).padding(.vertical, 14)
+        .padding(.horizontal, 15).padding(.vertical, 12)
         .mobileGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(.horizontal, 14).padding(.bottom, 9)
     }
 
     private var composerMetadata: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Menu {
                 ForEach(sessions.models) { model in
-                    Button {
-                        selectedModelID = model.id
-                        let stored = MobileModelPreference.readEffort(computerID: computer.id)
-                        let effort = model.efforts.first(where: { $0.id == stored })?.id ?? model.defaultEffort
-                        MobileModelPreference.save(model.id, effort: effort, computerID: computer.id)
-                        Task { await loadSessions() }
-                    } label: {
-                        if currentModel?.id == model.id {
-                            Label(composerModelLabel(model), systemImage: "checkmark")
-                        } else {
-                            Text(model.shortName)
+                    if model.efforts.isEmpty {
+                        Button {
+                            selectNewConversationModel(model, effort: nil)
+                        } label: {
+                            if currentModel?.id == model.id {
+                                Label(model.shortName, systemImage: "checkmark")
+                            } else {
+                                Text(model.shortName)
+                            }
+                        }
+                    } else {
+                        Menu {
+                            ForEach(model.efforts) { effort in
+                                Button {
+                                    selectNewConversationModel(model, effort: effort.id)
+                                } label: {
+                                    if currentModel?.id == model.id && currentEffort == effort.id {
+                                        Label(effort.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(effort.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            if currentModel?.id == model.id {
+                                Label(composerModelLabel(model), systemImage: "checkmark")
+                            } else {
+                                Text(model.shortName)
+                            }
                         }
                     }
                 }
             } label: {
-                Text(currentModel.map(composerModelLabel)
-                     ?? (sessions.loading ? "正在读取模型…" : "模型不可用"))
+                HStack(spacing: 3) {
+                    Text(currentModel.map(composerModelLabel)
+                         ?? (sessions.loading ? "正在读取模型…" : "模型不可用"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .accessibilityIdentifier("newConversationModel")
             if currentModel != nil {
                 Text("余额 \(sessions.funds.available(provider: currentModel?.provider) ?? "暂不可用")")
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .accessibilityIdentifier("newConversationBalance")
                     .layoutPriority(1)
             }
         }
         .font(.caption2)
         .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .minimumScaleFactor(0.8)
     }
 
-    private var composerToolbar: some View {
+    private func selectNewConversationModel(_ model: ComposerModel, effort: String?) {
+        selectedModelID = model.id
+        selectedEffortID = effort
+        let resolvedEffort = effort ?? model.defaultEffort
+        MobileModelPreference.save(model.id, effort: resolvedEffort, computerID: computer.id)
+        MobileHaptics.selection()
+        Task { await sessions.refreshBalances(computer: computer, provider: model.provider) }
+    }
+
+    private func composerToolbar(canSend: Bool) -> some View {
         HStack(spacing: 0) {
             MobileComposerAddButton(additions: additions) {
                 inputFocused = false
@@ -1857,13 +2716,29 @@ private struct RemoteNewConversationView: View {
             }
             .disabled(submitting || additions.importing)
             Menu {
-                Button("仅可查看") { selectedPermission = "read-only" }
-                Button("工作区内修改") { selectedPermission = "workspace-write" }
-                Button("完全权限") { selectedPermission = "danger-full-access" }
+                ForEach(sessions.permissions) { permission in
+                    Button {
+                        selectedPermission = permission.id
+                        MobileHaptics.selection()
+                    } label: {
+                        if selectedPermission == permission.id {
+                            Label(permission.name, systemImage: "checkmark")
+                        } else {
+                            Text(permission.name)
+                        }
+                    }
+                }
+                if selectedPermission != nil {
+                    Divider()
+                    Button("使用电脑默认权限") {
+                        selectedPermission = nil
+                        MobileHaptics.selection()
+                    }
+                }
             } label: {
                 Image(systemName: selectedPermission == nil ? "shield.lefthalf.filled" : "shield.checkered")
                     .font(.system(size: 17))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(permissionTint(selectedPermission))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -1871,24 +2746,24 @@ private struct RemoteNewConversationView: View {
             .accessibilityLabel("访问权限")
             composerMetadata.frame(maxWidth: .infinity, alignment: .leading)
             MobileVoiceButton(voice: voice, action: toggleVoice)
-                .disabled(submitting || voice.recording)
+                .disabled(submitting || voice.recording || voice.finalizing)
             Button { startDraft() } label: {
                 ZStack {
-                    Circle().fill(.blue).frame(width: 34, height: 34)
+                    Circle()
+                        .fill(canSend || submitting ? Color.accentColor : Color(uiColor: .tertiaryLabel))
+                        .frame(width: 34, height: 34)
                     if submitting {
                         ProgressView().tint(.white)
                     } else {
                         Image(systemName: "arrow.up")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.white)
                     }
                 }
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
             }
-            .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !additions.hasAttachments)
-                      || pendingSubmission != nil || submitting || sessions.starting || additions.importing
-                      || (additions.mode == .goal && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            .disabled(!canSend)
             .accessibilityLabel(submitting ? "正在创建对话" : "发送新对话")
             .accessibilityIdentifier("newConversationSend")
         }
@@ -2027,6 +2902,7 @@ private struct RemoteNewConversationView: View {
                 pendingSubmission = nil
                 createdDraftID = nil
                 createdSession = session
+                MobileHaptics.impact(.light)
                 showingCreatedSession = true
             case .rejected:
                 updateDraft(pending: nil, sessionID: createdDraftID)
@@ -2050,30 +2926,80 @@ private struct RemoteDirectoryBrowser: View {
     @State private var error: String?
     @State private var showingCreate = false
     @State private var newName = ""
+    @State private var showHidden = false
 
     var body: some View {
         NavigationStack {
             List {
+                if let error {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                            Text(error).font(.subheadline).foregroundStyle(.red)
+                        }
+                        Button("重试") { Task { await load(path: listing?.path) } }
+                    }
+                }
                 if let listing {
+                    let visibleEntries = listing.entries.filter { showHidden || !$0.hidden }
                     Section("位置") {
                         Menu {
                             ForEach(listing.crumbs) { crumb in
                                 Button(crumb.name) { Task { await load(path: crumb.path) } }
                             }
                         } label: {
-                            Label(listing.path, systemImage: "folder")
-                                .lineLimit(1).truncationMode(.middle)
-                        }
-                    }
-                    Section("文件夹") {
-                        ForEach(listing.entries.filter { !$0.hidden }) { entry in
-                            Button { Task { await load(path: entry.path) } } label: {
-                                HStack {
-                                    Label(entry.name, systemImage: "folder")
-                                    Spacer()
-                                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill")
+                                    .foregroundStyle(Color.accentColor)
+                                Text(listing.path)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if loading {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
                                 }
                             }
+                        }
+                        .disabled(loading)
+                        if listing.crumbs.count > 1, let parent = listing.crumbs.dropLast().last {
+                            Button {
+                                Task { await load(path: parent.path) }
+                            } label: {
+                                Label("返回上一级（\(parent.name)）", systemImage: "arrow.uturn.backward")
+                                    .font(.subheadline)
+                            }
+                            .disabled(loading)
+                        }
+                        Toggle("显示隐藏文件夹", isOn: $showHidden)
+                            .font(.subheadline)
+                    }
+                    Section("文件夹") {
+                        if visibleEntries.isEmpty {
+                            Text("此目录下没有子文件夹")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(visibleEntries) { entry in
+                            Button {
+                                MobileHaptics.selection()
+                                Task { await load(path: entry.path) }
+                            } label: {
+                                HStack {
+                                    Label(entry.name, systemImage: "folder.fill")
+                                        .foregroundStyle(entry.hidden ? Color.secondary : Color.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .disabled(loading)
                         }
                         if listing.truncated {
                             Text("此目录项目过多，仅显示部分文件夹")
@@ -2081,15 +3007,13 @@ private struct RemoteDirectoryBrowser: View {
                         }
                     }
                 } else if loading {
-                    ProgressView("正在读取 Mac 文件夹…")
-                }
-                if let error {
-                    Section {
-                        Text(error).foregroundStyle(.red)
-                        Button("重试") { Task { await load(path: listing?.path) } }
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在读取电脑文件夹…").foregroundStyle(.secondary)
                     }
                 }
             }
+            .refreshable { await load(path: listing?.path) }
             .navigationTitle("添加项目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2097,12 +3021,15 @@ private struct RemoteDirectoryBrowser: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .confirmationAction) {
-                    Button("新建文件夹") {
+                    Button {
                         newName = ""
                         showingCreate = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
                     }
+                    .accessibilityLabel("新建文件夹")
                     .disabled(listing == nil || loading)
-                    Button("使用此文件夹") {
+                    Button("使用此目录") {
                         if let path = listing?.path { Task { await add(path: path) } }
                     }
                     .disabled(listing == nil || loading)
@@ -2114,10 +3041,12 @@ private struct RemoteDirectoryBrowser: View {
                 Button("创建并添加") {
                     if let parent = listing?.path { Task { await create(parent: parent) } }
                 }
+                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } message: {
-                Text("在当前 Mac 目录下新建文件夹，并加入项目列表")
+                Text("在当前电脑目录下新建文件夹，并加入项目列表")
             }
         }
+        .interactiveDismissDisabled(loading)
         .task { await load(path: nil) }
     }
 
@@ -2128,7 +3057,7 @@ private struct RemoteDirectoryBrowser: View {
             listing = try await sessions.listDirectories(computer: computer, path: path)
             error = nil
         } catch {
-            self.error = "无法浏览这台 Mac 的文件夹，请重试"
+            self.error = "无法浏览这台电脑的文件夹，请重试"
         }
     }
 
@@ -2137,22 +3066,28 @@ private struct RemoteDirectoryBrowser: View {
         defer { loading = false }
         do {
             let selected = try await sessions.addDirectory(computer: computer, path: path)
+            MobileHaptics.notify(.success)
             onSelected(selected)
         } catch {
             self.error = "无法将此文件夹添加为项目，请重试"
+            MobileHaptics.notify(.error)
         }
     }
 
     private func create(parent: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         loading = true
         defer { loading = false }
         do {
             let path = try await sessions.createDirectory(computer: computer,
-                                                           parent: parent, name: newName)
+                                                           parent: parent, name: trimmed)
             let selected = try await sessions.addDirectory(computer: computer, path: path)
+            MobileHaptics.notify(.success)
             onSelected(selected)
         } catch {
             self.error = "无法新建项目文件夹：\(error.localizedDescription)"
+            MobileHaptics.notify(.error)
         }
     }
 }
@@ -2160,53 +3095,132 @@ private struct RemoteDirectoryBrowser: View {
 struct RemoteLandingView: View {
     @ObservedObject var connection: MobileConnection
     @State private var showingConnect = false
+    @State private var autoScanOnConnect = false
 
     var body: some View {
         VStack(spacing: 0) {
             MobileWelcomeBrand()
-                .padding(.horizontal, 32)
-                .padding(.top, 44)
-                .padding(.bottom, 24)
+                .padding(.horizontal, 24)
+                .padding(.top, 36)
+                .padding(.bottom, 16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    if !connection.computers.isEmpty {
-                        Text("已配对的电脑").font(.caption.bold()).foregroundStyle(.secondary)
-                        ForEach(connection.computers) { computer in
-                            Button { connection.select(computer.id) } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "desktopcomputer")
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(computer.name).font(.headline)
-                                        Text(computer.id).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption)
-                                }
+                    if let error = connection.error {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .padding(.top, 2)
+                            Text(error)
+                                .font(.subheadline)
                                 .foregroundStyle(.primary)
-                                .padding(.vertical, 10)
+                            Spacer(minLength: 4)
+                            Button {
+                                withAnimation(.snappy(duration: 0.18)) { connection.error = nil }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭错误提示")
+                        }
+                        .padding(14)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    if !connection.computers.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("已配对的电脑")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 4)
+                            VStack(spacing: 0) {
+                                ForEach(Array(connection.computers.enumerated()), id: \.element.id) { index, computer in
+                                    Button {
+                                        MobileHaptics.selection()
+                                        connection.select(computer.id)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: "desktopcomputer")
+                                                .font(.title3)
+                                                .foregroundStyle(Color.accentColor)
+                                                .frame(width: 28)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(computer.name)
+                                                    .font(.headline)
+                                                    .lineLimit(1)
+                                                Text(computer.id)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                            }
+                                            Spacer(minLength: 8)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .foregroundStyle(.primary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 12)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.99))
+                                    if index < connection.computers.count - 1 {
+                                        Divider().padding(.leading, 54)
+                                    }
+                                }
+                            }
+                            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
                     } else {
                         MobileWelcomeMessage()
-                            .padding(.top, 100)
+                            .padding(.top, 36)
                         Text("在电脑应用中打开“连接手机”，扫码或粘贴链接后即可查看项目和对话")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    Button { showingConnect = true } label: {
-                        Label("连接电脑", systemImage: "plus")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .background(Color.primary, in: RoundedRectangle(cornerRadius: 12))
+                    VStack(spacing: 12) {
+                        Button {
+                            autoScanOnConnect = true
+                            showingConnect = true
+                        } label: {
+                            Label("扫码连接电脑", systemImage: "qrcode.viewfinder")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 15)
+                                .foregroundStyle(.white)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(MobilePressedButtonStyle())
+                        Button {
+                            autoScanOnConnect = false
+                            showingConnect = true
+                        } label: {
+                            Label("连接电脑", systemImage: "link")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 15)
+                                .foregroundStyle(.primary)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                                )
+                        }
+                        .buttonStyle(MobilePressedButtonStyle())
                     }
-                    .buttonStyle(.plain)
+                    .padding(.top, 4)
                 }
                 .padding(.horizontal, 24)
+                .padding(.bottom, 28)
             }
         }
-        .background(Color(uiColor: .systemBackground))
-        .sheet(isPresented: $showingConnect) { ConnectView(connection: connection) }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .sheet(isPresented: $showingConnect) {
+            ConnectView(connection: connection, autoOpenScanner: autoScanOnConnect)
+        }
     }
 }

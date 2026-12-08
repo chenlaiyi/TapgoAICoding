@@ -13,6 +13,16 @@ struct MobileFilePreviewSheet: View {
     @State private var revision = 0
     @State private var previewDirectory: URL?
     @State private var showingExporter = false
+    @State private var exportNotice: String?
+    @State private var exportError: String?
+
+    private var exportContentType: UTType {
+        let ext = URL(fileURLWithPath: title).pathExtension
+        if !ext.isEmpty, let type = UTType(filenameExtension: ext) {
+            return type
+        }
+        return .data
+    }
 
     var body: some View {
         NavigationStack {
@@ -20,54 +30,75 @@ struct MobileFilePreviewSheet: View {
                 if let previewURL {
                     QuickLookView(url: previewURL)
                         .ignoresSafeArea(edges: .bottom)
+                        .overlay(alignment: .bottom) {
+                            if let file {
+                                Text(MobileFileSize.format(file.byteCount))
+                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .mobileGlass(in: Capsule())
+                                    .padding(.bottom, 12)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                 } else if let error {
                     VStack(spacing: 12) {
                         Image(systemName: "exclamationmark.triangle")
                             .font(.largeTitle).foregroundStyle(.orange)
                         Text(error).multilineTextAlignment(.center).foregroundStyle(.secondary)
                         Button("重试") { revision += 1 }
-                            .frame(minHeight: 44)
+                            .buttonStyle(.borderedProminent)
                     }
                     .padding(24)
                 } else {
                     ProgressView("正在读取文件…")
                 }
             }
+            .mobileToast($exportNotice, topPadding: 12)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                if let file, let previewURL {
-                    ToolbarItem(placement: .primaryAction) {
+                if file != nil, let previewURL {
+                    ToolbarItemGroup(placement: .primaryAction) {
                         ShareLink(item: previewURL) {
                             Image(systemName: "square.and.arrow.up")
                         }
                         .accessibilityLabel("分享文件")
-                    }
-                    ToolbarItem(placement: .primaryAction) {
                         Button {
+                            MobileHaptics.selection()
                             showingExporter = true
                         } label: {
                             Image(systemName: "folder.badge.plus")
                         }
                         .accessibilityLabel("存储到文件")
                     }
-                    ToolbarItem(placement: .secondaryAction) {
-                        Text(MobileFileSize.format(file.byteCount))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
                 }
+            }
+            .alert("无法存储文件", isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )) {
+                Button("好", role: .cancel) { exportError = nil }
+            } message: {
+                Text(exportError ?? "")
             }
         }
         .task(id: revision) { await loadFile() }
         .fileExporter(isPresented: $showingExporter,
                       document: file.map { MobilePreviewDocument(data: $0.data) },
-                      contentType: .data,
+                      contentType: exportContentType,
                       defaultFilename: MobileFilePreviewName.name(forPath: path)) { result in
-            if case .failure(let failure) = result {
-                error = "保存失败：\(failure.localizedDescription)"
+            switch result {
+            case .success:
+                MobileHaptics.notify(.success)
+                exportNotice = "已存储到文件"
+            case .failure(let failure):
+                MobileHaptics.notify(.error)
+                exportError = "保存失败：\(failure.localizedDescription)"
             }
         }
         .onDisappear {
@@ -121,6 +152,7 @@ private struct QuickLookView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: QLPreviewController, context: Context) {
+        guard context.coordinator.url != url else { return }
         context.coordinator.url = url
         controller.reloadData()
     }

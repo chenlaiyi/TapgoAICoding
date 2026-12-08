@@ -53,4 +53,19 @@ final class MobileFileBrowserTests: XCTestCase {
         XCTAssertEqual(listing.entries[0].size, 42)
         XCTAssertFalse(listing.truncated)
     }
+
+    func testBuildsBreadcrumbsAndSemanticSymbols() {
+        let crumbs = MobileFileBrowser.breadcrumbs(for: "mobile/ios/Sources")
+        XCTAssertEqual(crumbs.map(\.title), ["根目录", "mobile", "ios", "Sources"])
+        XCTAssertEqual(crumbs.map(\.path), ["", "mobile", "mobile/ios", "mobile/ios/Sources"])
+        XCTAssertEqual(MobileFileBrowser.breadcrumbs(for: "").count, 1)
+
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "RemoteChatView.swift"), "swift")
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "index.ts"), "chevron.left.forwardslash.chevron.right")
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "project.yml"), "curlybraces")
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "README.md"), "doc.plaintext")
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "shot.png"), "photo")
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "run.sh"), "terminal")
+        XCTAssertEqual(MobileFileBrowser.symbol(for: "Makefile"), "doc.text")
+    }
 }

@@ -4,7 +4,7 @@ final class MobileConnectionUITests: XCTestCase {
     func testUnifiedComposerQuickMenu() {
         for appearance in ["Light", "Dark"] {
             let app = XCUIApplication()
-            app.launchArguments = ["--dsh-mobile-test-url", "https://menu.example/?token=fixture&name=Studio%20Mac",
+            app.launchArguments = ["--dsh-mobile-test-url", "https://menu-\(UUID().uuidString.lowercased()).example/?token=fixture&name=Studio%20Mac",
                                    "--dsh-mobile-test-sessions", "[{\"sessionId\":\"menu\",\"cwd\":\"/work\",\"running\":false,\"updatedAt\":1,\"projections\":{\"values\":{\"title\":\"Menu chat\"}}}]",
                                    "--dsh-mobile-test-messages", "[]", "-AppleInterfaceStyle", appearance]
             app.launch()
@@ -14,7 +14,7 @@ final class MobileConnectionUITests: XCTestCase {
             XCTAssertTrue(app.buttons["取消模式"].waitForExistence(timeout: 3))
             app.buttons["取消模式"].tap()
             app.buttons["返回远程首页"].tap()
-            app.buttons["Menu chat"].tap()
+            sessionRow(app, titled: "Menu chat").tap()
             inspectQuickMenu(app, name: "chat-menu-" + appearance)
             app.buttons["composerAction-goal"].tap()
             XCTAssertTrue(app.buttons["取消模式"].waitForExistence(timeout: 3))
@@ -40,9 +40,9 @@ final class MobileConnectionUITests: XCTestCase {
         app.launch()
         app.buttons["新对话输入框"].tap()
         inspectQuickMenu(app, name: "new-menu-reduced-transparency")
-        app.otherElements["composerMenuDismiss"].tap()
+        app.buttons["composerMenuDismiss"].tap()
         app.buttons["返回远程首页"].tap()
-        app.buttons["Glass chat"].tap()
+        sessionRow(app, titled: "Glass chat").tap()
         XCTAssertTrue(app.buttons["更多"].isHittable)
         XCTAssertTrue(app.buttons["返回"].isHittable)
         inspectQuickMenu(app, name: "chat-menu-reduced-transparency")
@@ -78,8 +78,12 @@ final class MobileConnectionUITests: XCTestCase {
                                "--dsh-mobile-test-sessions", "[]", "--dsh-mobile-test-attachments"]
         app.launch()
         app.buttons["新对话输入框"].tap()
-        app.buttons["composerAdd"].tap()
-        app.buttons["composerAction-camera"].tap()
+        let addButton = app.buttons["composerAdd"]
+        XCTAssertTrue(addButton.waitForExistence(timeout: 5))
+        addButton.tap()
+        let cameraAction = app.buttons["composerAction-camera"]
+        XCTAssertTrue(cameraAction.waitForExistence(timeout: 5))
+        cameraAction.tap()
         XCTAssertTrue(app.staticTexts["此设备无法使用相机，请选择照片"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["移除fixture.txt"].exists)
         app.buttons["composerAdd"].tap()
@@ -124,7 +128,7 @@ final class MobileConnectionUITests: XCTestCase {
                                "--dsh-mobile-test-messages", "[]", "--dsh-mobile-test-composer-projections",
                                String(decoding: try JSONSerialization.data(withJSONObject: baseline), as: UTF8.self)]
         app.launch()
-        app.buttons["State chat"].tap()
+        sessionRow(app, titled: "State chat").tap()
         XCTAssertTrue(app.buttons["退出方案模式"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["目标：检查项目"].exists)
         XCTAssertTrue(app.buttons["暂停目标"].exists)
@@ -164,9 +168,10 @@ final class MobileConnectionUITests: XCTestCase {
             XCTAssertLessThanOrEqual(row.frame.maxY, add.frame.minY)
         }
         keepScreenshot(app, name: name)
-        app.otherElements["composerMenuDismiss"].tap()
-        XCTAssertFalse(app.buttons["composerAction-camera"].exists)
+        app.buttons["composerMenuDismiss"].tap()
+        XCTAssertTrue(app.buttons["composerAction-camera"].waitForNonExistence(timeout: 3))
         add.tap()
+        XCTAssertTrue(app.buttons["composerAction-plan"].waitForExistence(timeout: 3))
     }
 
     func testSwitchComputerFromHomeShortcuts() {
@@ -262,7 +267,7 @@ final class MobileConnectionUITests: XCTestCase {
         app.buttons["V41 Flash · 账号"].tap()
         XCTAssertTrue(app.staticTexts["余额 ¥23.51"].waitForExistence(timeout: 3))
         app.buttons["返回远程首页"].tap()
-        app.buttons["Balance chat"].tap()
+        sessionRow(app, titled: "Balance chat").tap()
         XCTAssertTrue(app.staticTexts["余额 ¥23.51"].waitForExistence(timeout: 3))
         app.buttons["选择模型"].tap()
         XCTAssertTrue(app.buttons["V41 Flash · 账号"].exists)
@@ -333,9 +338,12 @@ final class MobileConnectionUITests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
         app.buttons["按时间倒序排列"].tap()
+        XCTAssertTrue(app.buttons["按时间倒序排列"].waitForNonExistence(timeout: 3))
         XCTAssertFalse(app.buttons["添加连接"].exists)
         app.buttons["打开顶部菜单"].tap()
-        app.buttons["设置"].tap()
+        let settings = app.buttons["设置"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 3))
+        settings.tap()
         XCTAssertTrue(app.staticTexts["远程控制"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["Studio Mac"].exists)
         XCTAssertTrue(app.buttons["添加连接"].exists)
@@ -357,7 +365,6 @@ final class MobileConnectionUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Studio Mac"].exists)
         XCTAssertTrue(app.staticTexts["默认工作区"].exists)
         XCTAssertTrue(app.staticTexts["在这台 Mac 工作"].exists)
-        XCTAssertTrue(app.staticTexts["当前分支"].exists)
         XCTAssertTrue(app.textFields["newConversationInput"].exists)
         XCTAssertTrue(app.staticTexts["V41 Flash · 账号"].exists)
         XCTAssertTrue(app.staticTexts["余额 ¥28.51"].exists)
@@ -392,7 +399,7 @@ final class MobileConnectionUITests: XCTestCase {
             checkLowerToolbar(app, inputID: "newConversationInput", modelID: "newConversationModel", balanceID: "newConversationBalance")
             keepScreenshot(app, name: "new-toolbar-" + appearance)
             app.buttons["返回远程首页"].tap()
-            app.buttons["Toolbar chat"].tap()
+            sessionRow(app, titled: "Toolbar chat").tap()
             checkLowerToolbar(app, inputID: "chatComposerInput", modelID: "选择模型", balanceID: "availableBalance")
             keepScreenshot(app, name: "chat-toolbar-" + appearance)
         }
@@ -437,7 +444,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-events", "[]"
         ]
         app.launch()
-        app.buttons["键盘测试"].tap()
+        sessionRow(app, titled: "键盘测试").tap()
         let composer = app.descendants(matching: .any)["chatComposerInput"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["收起键盘"].exists)
@@ -462,7 +469,7 @@ final class MobileConnectionUITests: XCTestCase {
         let compactY = app.buttons["composerAdd"].frame.minY
         inspectQuickMenu(app, name: "reading-compact-menu")
         XCTAssertEqual(app.buttons["composerAdd"].frame.minY, compactY, accuracy: 2)
-        app.otherElements["composerMenuDismiss"].tap()
+        app.buttons["composerMenuDismiss"].tap()
         XCTAssertTrue(expand.exists)
         keepScreenshot(app, name: "reading-compact-draft")
         expand.tap()
@@ -596,7 +603,7 @@ final class MobileConnectionUITests: XCTestCase {
             app.launchArguments += ["-AppleInterfaceStyle", "Dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         }
         app.launch()
-        app.buttons["回复操作"].tap()
+        sessionRow(app, titled: "回复操作").tap()
         if invalidMetadata == "expired-summary" {
             XCTAssertTrue(app.staticTexts["这次文件变更的预览已不可用"].waitForExistence(timeout: 5))
         } else if invalidMetadata == "summary" {
@@ -652,7 +659,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-messages", String(decoding: payload, as: UTF8.self)
         ]
         app.launch()
-        app.buttons["Markdown 示例"].tap()
+        sessionRow(app, titled: "Markdown 示例").tap()
         XCTAssertTrue(app.staticTexts["检查结果"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "服务正常")).firstMatch.exists)
         XCTAssertTrue(app.staticTexts["printf ok"].exists)
@@ -661,7 +668,7 @@ final class MobileConnectionUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["子项目"].exists)
         XCTAssertTrue(app.staticTexts["已完成"].exists)
         XCTAssertTrue(app.staticTexts["待完成"].exists)
-        XCTAssertTrue(app.buttons["复制"].exists)
+        XCTAssertTrue(app.buttons["复制代码"].exists)
         XCTAssertTrue(app.buttons["思考过程"].exists)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.lifetime = .keepAlways
@@ -711,7 +718,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-events", String(decoding: payload, as: UTF8.self)
         ]
         app.launch()
-        app.buttons["检查项目"].tap()
+        sessionRow(app, titled: "检查项目").tap()
         XCTAssertTrue(app.staticTexts["过程 · 2 项操作"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts.matching(identifier: "过程 · 2 项操作").count, 1)
         XCTAssertFalse(app.staticTexts["README.md"].exists)
@@ -744,7 +751,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-stream", "[{\"type\":\"start\"},{\"type\":\"chunk\",\"chunk\":{\"type\":\"text-delta\",\"text\":\"正在核对输出格式\"}}]"
         ]
         app.launch()
-        app.buttons["实时回复"].tap()
+        sessionRow(app, titled: "实时回复").tap()
         XCTAssertTrue(app.staticTexts["正在核对输出格式"].waitForExistence(timeout: 5))
     }
 
@@ -759,7 +766,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-append", "[\"，继续第二段\",\"，再到第三段\"]"
         ]
         app.launch()
-        app.buttons["逐步回复"].tap()
+        sessionRow(app, titled: "逐步回复").tap()
         for text in ["第一段", "第一段，继续第二段", "第一段，继续第二段，再到第三段"] {
             XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 5))
             XCTAssertTrue(app.descendants(matching: .any)["assistantReplyStreaming"].exists)
@@ -804,7 +811,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-balance", "23.51", "--dsh-mobile-test-reply-actions",
             "--dsh-mobile-test-assistant-batches", String(decoding: try JSONSerialization.data(withJSONObject: batches), as: UTF8.self)]
         app.launch()
-        app.buttons["流式衔接"].tap()
+        sessionRow(app, titled: "流式衔接").tap()
         let advance = app.buttons["追加回复事件"]
         XCTAssertTrue(app.staticTexts["先检查第一步，"].waitForExistence(timeout: 5))
         advance.tap()
@@ -856,7 +863,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-send", "controlled-success"
         ]
         app.launch()
-        app.buttons["运行中"].tap()
+        sessionRow(app, titled: "运行中").tap()
         XCTAssertTrue(app.buttons["停止运行"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["README.md"].exists)
         app.staticTexts["过程 · 1 项操作"].tap()
@@ -901,7 +908,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-events", String(decoding: try JSONSerialization.data(withJSONObject: events), as: UTF8.self)]
         app.launchArguments += ["-AppleInterfaceStyle", "Dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
-        app.buttons["长过程测试"].tap()
+        sessionRow(app, titled: "长过程测试").tap()
         let summary = app.staticTexts["过程 · 40 项操作"]
         XCTAssertTrue(summary.waitForExistence(timeout: 5))
         summary.tap()
@@ -925,25 +932,32 @@ final class MobileConnectionUITests: XCTestCase {
                 "prompts": ["解释实现步骤", "补充手机端自动化测试，覆盖任务执行中发送补充提示词、保留已有草稿和照片，以及断线恢复后再次显示推荐提示词"]]]
         ]
         let app = XCUIApplication()
-        app.launchArguments = ["--dsh-mobile-test-url", "https://suggestions.example/?token=fixture&name=Studio%20Mac",
+        app.launchArguments = ["--dsh-mobile-test-url", "https://suggestions-\(UUID().uuidString.lowercased()).example/?token=fixture&name=Studio%20Mac",
             "--dsh-mobile-test-sessions",
             "[{\"sessionId\":\"suggestions\",\"cwd\":\"/work/TapgoAICoding\",\"running\":false,\"updatedAt\":1,\"projections\":{\"values\":{\"title\":\"推荐测试\"}}}]",
             "--dsh-mobile-test-events", String(decoding: try JSONSerialization.data(withJSONObject: events), as: UTF8.self),
             "--dsh-mobile-test-send", "controlled-success"]
         app.launch()
-        app.buttons["推荐测试"].tap()
-        let suggestion = app.buttons["nextPromptSuggestion"].firstMatch
-        XCTAssertTrue(suggestion.waitForExistence(timeout: 5))
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "推荐测试")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let acceptPill = app.buttons["nextPromptSuggestion"].firstMatch
+        XCTAssertTrue(acceptPill.waitForExistence(timeout: 5))
+        keepScreenshot(app, name: "native-next-prompt-inline")
         let composer = app.descendants(matching: .any)["chatComposerInput"]
-        XCTAssertEqual(composer.value as? String, "解释实现步骤")
-        app.buttons.matching(identifier: "nextPromptSuggestion").element(boundBy: 1).tap()
-        XCTAssertTrue((composer.value as? String)?.hasPrefix("补充手机端自动化测试") == true)
+        XCTAssertEqual(composer.value as? String ?? "", "")
+        XCTAssertFalse(app.buttons["发送"].isEnabled)
+        // Typing directly replaces the grey inline suggestion without concatenating it.
         composer.tap()
-        composer.typeText(" Existing draft")
-        let editedDraft = composer.value as? String ?? ""
-        XCTAssertTrue(editedDraft.contains("Existing draft"), "Edited draft: \(editedDraft)")
-        suggestion.tap()
-        XCTAssertEqual(composer.value as? String, editedDraft + "\n\n解释实现步骤")
+        composer.typeText("自有草稿")
+        XCTAssertEqual(composer.value as? String, "自有草稿")
+        XCTAssertFalse(acceptPill.exists)
+        app.buttons["清空输入"].tap()
+        XCTAssertTrue(acceptPill.waitForExistence(timeout: 3))
+        // Tapping the inline accept pill fills the editable draft without auto-sending.
+        acceptPill.tap()
+        XCTAssertEqual(composer.value as? String, "解释实现步骤")
+        XCTAssertFalse(acceptPill.exists)
         XCTAssertFalse(app.buttons["完成测试发送"].exists)
         XCTAssertTrue(app.buttons["发送"].isEnabled)
         keepScreenshot(app, name: "native-next-prompt-draft")
@@ -970,7 +984,7 @@ final class MobileConnectionUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Studio Mac"].exists)
         XCTAssertTrue(app.staticTexts["置顶"].exists)
         XCTAssertTrue(app.staticTexts["TapgoAICoding"].exists)
-        XCTAssertTrue(app.buttons["修复手机布局"].exists)
+        XCTAssertTrue(sessionRow(app, titled: "修复手机布局").exists)
         XCTAssertTrue(app.staticTexts["Third"].exists)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.lifetime = .keepAlways
@@ -979,9 +993,9 @@ final class MobileConnectionUITests: XCTestCase {
         let search = app.textFields["搜索项目或对话"]
         search.tap()
         search.typeText("服务器")
-        XCTAssertTrue(app.buttons["检查服务器"].exists)
-        XCTAssertFalse(app.buttons["修复手机布局"].exists)
-        app.buttons["检查服务器"].tap()
+        XCTAssertTrue(sessionRow(app, titled: "检查服务器").exists)
+        XCTAssertFalse(sessionRow(app, titled: "修复手机布局").exists)
+        sessionRow(app, titled: "检查服务器").tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "服务运行正常")).firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["发送"].exists)
         XCTAssertTrue(app.staticTexts["余额 ¥28.51"].waitForExistence(timeout: 3))
@@ -1107,7 +1121,7 @@ final class MobileConnectionUITests: XCTestCase {
 
         app.buttons["关闭远程控制设置"].tap()
         app.buttons["远程, Studio Mac 工作"].tap()
-        XCTAssertTrue(app.staticTexts["已配对的 Mac"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["已配对的电脑"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Studio Mac 工作"].exists)
         XCTAssertFalse(app.buttons["重命名当前电脑"].exists)
         XCTAssertFalse(app.buttons["连接其他 Mac"].exists)
@@ -1116,7 +1130,7 @@ final class MobileConnectionUITests: XCTestCase {
         app.buttons["添加连接"].tap()
         XCTAssertTrue(app.buttons["从剪贴板粘贴"].exists)
 
-        let link = app.textFields["https://…?token=…"]
+        let link = app.textFields["https://… 或 http://192.168.x.x:19389/?token=…"]
         link.tap()
         link.typeText("https://macbook-pro.tail.example:8443/?token=fixture2&name=MacBook%20Pro")
         app.buttons["连接"].tap()
@@ -1130,7 +1144,10 @@ final class MobileConnectionUITests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
 
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac 工作")).firstMatch.tap()
+        let studioRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac 工作"))
+            .allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(studioRow)
+        studioRow?.tap()
         XCTAssertTrue(app.staticTexts["远程"].waitForExistence(timeout: 5))
     }
 
@@ -1189,7 +1206,7 @@ final class MobileConnectionUITests: XCTestCase {
         composer.typeText(" next draft")
         app.buttons["完成测试发送"].tap()
         XCTAssertTrue(app.buttons["发送"].waitForExistence(timeout: 5))
-        XCTAssertEqual(composer.value as? String, "first message next draft")
+        XCTAssertEqual(composer.value as? String, "next draft")
         XCTAssertFalse(app.buttons["停止运行"].exists)
         XCTAssertTrue(app.buttons["发送"].isEnabled)
         keepScreenshot(app, name: "preserved-draft-after-send")
@@ -1271,9 +1288,9 @@ final class MobileConnectionUITests: XCTestCase {
         XCTAssertTrue(retry.waitForExistence(timeout: 5))
         XCTAssertEqual(input.value as? String, "repeat this text")
         XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "fixture.txt")).firstMatch.exists)
-        input.tap()
+        input.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         input.typeText(" with new edits")
-        dismissKeyboard(app)
+        XCTAssertEqual(input.value as? String, "repeat this text with new edits")
         retry.tap()
         XCTAssertTrue(complete.waitForExistence(timeout: 5))
         complete.tap()
@@ -1397,7 +1414,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-messages", "[]", "--dsh-mobile-test-balance", "23.51", "--dsh-mobile-test-api-balance", "86.77",
             "--dsh-mobile-test-model-selection", success ? "model-success" : "model-failure"]
         app.launch()
-        app.buttons["模型验收"].tap()
+        sessionRow(app, titled: "模型验收").tap()
         app.buttons["选择模型"].tap()
         let api = app.buttons["V41 Flash · API"]
         XCTAssertTrue(api.waitForExistence(timeout: 3))
@@ -1425,7 +1442,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-events", String(decoding: try JSONSerialization.data(withJSONObject: events), as: UTF8.self),
             "--dsh-mobile-test-balance", "23.51"]
         app.launch()
-        app.buttons["过程验收"].tap()
+        sessionRow(app, titled: "过程验收").tap()
         return app
     }
 
@@ -1436,7 +1453,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-messages", "[]", "--dsh-mobile-test-balance", "23.51",
             "--dsh-mobile-test-composer-projections", "{\"asOfSeq\":8,\"values\":{\"title\":\"Host 更新的任务标题\"}}"]
         app.launch()
-        app.buttons["列表中的旧标题"].tap()
+        sessionRow(app, titled: "列表中的旧标题").tap()
         XCTAssertTrue(app.staticTexts["Host 更新的任务标题"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.staticTexts["列表中的旧标题"].exists)
     }
@@ -1487,7 +1504,7 @@ final class MobileConnectionUITests: XCTestCase {
             "--dsh-mobile-test-balance", "23.51"]
         if largeText { app.launchArguments += ["-AppleInterfaceStyle", "Dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
         app.launch()
-        app.buttons["实时输出验收"].tap()
+        sessionRow(app, titled: "实时输出验收").tap()
         app.staticTexts["过程 · 1 项操作"].tap()
         XCTAssertTrue(app.staticTexts["liveToolPreview"].waitForExistence(timeout: 3))
         app.buttons["查看完整过程"].tap()
@@ -1519,7 +1536,7 @@ final class MobileConnectionUITests: XCTestCase {
                                        send: String? = nil) throws -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = [
-            "--dsh-mobile-test-url", "https://interaction.example/?token=fixture&name=Studio%20Mac",
+            "--dsh-mobile-test-url", "https://interaction-\(UUID().uuidString.lowercased()).example/?token=fixture&name=Studio%20Mac",
             "--dsh-mobile-test-sessions",
             "[{\"sessionId\":\"interaction\",\"cwd\":\"/work/TapgoAICoding\",\"running\":false,\"updatedAt\":1,\"projections\":{\"values\":{\"title\":\"交互测试\"}}}]",
             "--dsh-mobile-test-messages", String(decoding: try JSONSerialization.data(withJSONObject: messages), as: UTF8.self),
@@ -1536,6 +1553,12 @@ final class MobileConnectionUITests: XCTestCase {
         row.tap()
         XCTAssertTrue(app.descendants(matching: .any)["chatComposerInput"].waitForExistence(timeout: 5))
         return app
+    }
+
+    private func sessionRow(_ app: XCUIApplication, titled title: String) -> XCUIElement {
+        let row = app.buttons.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, "\(title)，")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        return row
     }
 
     private func keepScreenshot(_ app: XCUIApplication, name: String) {

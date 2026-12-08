@@ -108,4 +108,44 @@ enum MobileFileBrowser {
             return left.name.localizedStandardCompare(right.name) == .orderedAscending
         }
     }
+
+    /// Breadcrumb segments from workspace root down to the given relative path.
+    /// - Parameter path: workspace-relative directory path.
+    /// - Returns: ordered `(title, path)` pairs starting with root (`/`).
+    static func breadcrumbs(for path: String) -> [(title: String, path: String)] {
+        var result: [(title: String, path: String)] = [("根目录", "")]
+        let parts = path.split(separator: "/").map(String.init)
+        var current = ""
+        for part in parts {
+            current = child(part, of: current)
+            result.append((part, current))
+        }
+        return result
+    }
+
+    /// Semantic SF Symbol name for a workspace file based on its extension.
+    /// - Parameter fileName: file name or path.
+    /// - Returns: SF Symbol name suitable for list rows and diff headers.
+    static func symbol(for fileName: String) -> String {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        switch ext {
+        case "swift": return "swift"
+        case "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "java", "kt", "c", "cc", "cpp", "h", "hpp", "rb", "php":
+            return "chevron.left.forwardslash.chevron.right"
+        case "sh", "zsh", "bash":
+            return "terminal"
+        case "json", "yml", "yaml", "toml", "xml", "plist", "env":
+            return "curlybraces"
+        case "md", "mdx", "txt", "rst":
+            return "doc.plaintext"
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "ico":
+            return "photo"
+        case "pdf":
+            return "doc.richtext"
+        case "zip", "tar", "gz", "tgz", "ipa", "dmg":
+            return "doc.zipper"
+        default:
+            return "doc.text"
+        }
+    }
 }

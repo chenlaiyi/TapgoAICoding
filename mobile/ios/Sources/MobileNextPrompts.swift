@@ -42,6 +42,16 @@ struct MobileNextPrompts: Equatable {
         prompts.first { !Self.isQuestion($0) && !Self.isEcho($0, of: lastUserText) }
     }
 
+    /// Best suggestion for inline grey composer guidance, preferring actionable steps and skipping echoes.
+    /// - Parameter lastUserText: the user's latest sent message.
+    /// - Returns: non-echo suggestion text, or nil when no prompt applies.
+    func inlineSuggestion(excluding lastUserText: String?) -> String? {
+        if let actionable = bestExecutionPrompt(excluding: lastUserText) {
+            return actionable
+        }
+        return prompts.first { !Self.isEcho($0, of: lastUserText) }
+    }
+
     /// Whether a suggestion repeats the user's latest message after normalization.
     /// - Parameters:
     ///   - prompt: generated suggestion.

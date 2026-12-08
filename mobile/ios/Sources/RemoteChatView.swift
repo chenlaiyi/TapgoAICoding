@@ -50,6 +50,8 @@ private final class RemoteChat: ObservableObject {
     private let connectionLog = Logger(subsystem: "com.devtools.terminalSimple", category: "remote-chat")
     @Published var lines: [ChatLine] = []
     @Published private(set) var subagents: [MobileSubagentEntry] = []
+    @Published private(set) var liveSubagentMode: String?
+    @Published var speechCatalog: MobileSpeechCatalog?
     @Published private(set) var hasOlderHistory = false
     @Published private(set) var loadingOlderHistory = false
     private var oldestSequence: Int?
@@ -173,6 +175,7 @@ private final class RemoteChat: ObservableObject {
     @Published var permissions: [RemotePermission] = []
     @Published var selectedPermission: String?
     @Published var funds = MobileBalanceSnapshot()
+    @Published var balancesLoading = false
     private var balanceRevision = UUID()
     var balance: String? { funds.available(provider: selectedModel?.split(separator: "/").first.map(String.init)) }
 
@@ -185,7 +188,9 @@ private final class RemoteChat: ObservableObject {
     var balanceDetails: [String] { funds.accountDetails }
     @Published var tokenUsage: String?
     @Published var contextBudget: String?
+    @Published var contextUsage: MobileContextUsage?
     @Published var settingsLoading = false
+    @Published var continuing = false
     @Published var liveText = ""
     @Published var liveReasoning = ""
     @Published var liveActive = false
@@ -233,7 +238,7 @@ private final class RemoteChat: ObservableObject {
             let index = liveProcessIndex.map { $0 + 1 } ?? fallback
             visible.insert(line, at: min(index, visible.count))
         }
-        if running, !visible.contains(where: { $0.role == "process" && $0.live }) {
+        if running, liveText.isEmpty, !visible.contains(where: { $0.role == "process" && $0.live }) {
             var line = ChatLine(id: -2, role: "process", text: "", reasoning: "")
             line.turn = visible.last(where: { $0.role == "turn" })?.turn
             line.live = true
@@ -262,6 +267,7 @@ private final class RemoteChat: ObservableObject {
     @Published var queueBusyItemID: String?
     @Published var queueError: String?
     var imageLimits: MobileImageLimits { composerState.imageLimits }
+    var continuationEnding: Int? { composerState.continuationEnding }
     var sessionTitle: String? { composerState.sessionTitle }
     var planActive: Bool { composerState.planActive }
     var planPending: Bool { composerState.planPending }
@@ -270,6 +276,8 @@ private final class RemoteChat: ObservableObject {
     var goalRoundsStarted: Int? { composerState.goalRoundsStarted }
     var goalMaxRounds: Int? { composerState.goalMaxRounds }
     private var sessionId: String?
+    /// Deduplication identity reused if an empty continuation request times out.
+    private var pendingContinuation: (ending: Int, requestId: String)?
     /// Pairing needed to read attachment bytes through the Host.
     private var computer: SavedComputer?
     /// Owner of the paired routes, consulted when the active one stops answering.
@@ -339,12 +347,14 @@ private final class RemoteChat: ObservableObject {
 
     /// Current work summary for the Live Activity and any other surface showing progress.
     var liveActivityDetail: String {
-        guard let turn = lines.last(where: { $0.role == "turn" }) else { return "" }
-        if let activity = turn.activities.last(where: { !$0.finished }) ?? turn.activities.last {
-            return activity.liveLine
-        }
-        let line = liveReasoning.split(whereSeparator: \.isNewline).last.map(String.init) ?? liveReasoning
-        return line.trimmingCharacters(in: .whitespaces)
+        let turn = lines.last(where: { $0.role == "turn" })
+        let activeTool = turn?.activities.last(where: { !$0.finished })?.liveLine
+        let lastTool = turn?.activities.last?.liveLine
+        return MobileLiveActivityFormatting.liveDetail(
+            activeToolLine: activeTool,
+            liveAssistantText: liveText,
+            liveReasoning: liveReasoning,
+            lastToolLine: lastTool)
     }
 
     /// When the running turn started, as reported by the Host.
@@ -443,6 +453,10 @@ private final class RemoteChat: ObservableObject {
             queueBusyItemID = nil
             queueError = nil
             lastFrameAt = nil
+            pendingContinuation = nil
+            continuing = false
+            contextUsage = nil
+            contextBudget = nil
             attachmentImages = [:]
             failedAttachments = []
             loadingAttachments = []
@@ -624,6 +638,19 @@ private final class RemoteChat: ObservableObject {
                             }
                         } else if value["type"] as? String == "projection" {
                             composerState.consume(value)
+                            if let changes = value["changes"] as? [[String: Any]] {
+                                for change in changes {
+                                    if change["key"] as? String == "contextPressure" {
+                                        let usage = MobileContextUsage.decode(change["val"] as? [String: Any])
+                                        contextUsage = usage
+                                        contextBudget = usage?.detailedText
+                                    } else if change["key"] as? String == "subagent",
+                                              let info = change["val"] as? [String: Any],
+                                              let mode = info["mode"] as? String {
+                                        liveSubagentMode = mode
+                                    }
+                                }
+                            }
                         }
                     }
                     continue
@@ -674,6 +701,10 @@ private final class RemoteChat: ObservableObject {
                         nextPrompts.restore(values["nextPrompts"] as? [String: Any], running: running)
                         if let baseline = value["projections"] as? [String: Any] { composerState.restore(baseline) }
                         subagents = MobileSubagentCatalog.parse(values["subagentCatalog"])
+                        if let subInfo = values["subagent"] as? [String: Any],
+                           let mode = subInfo["mode"] as? String {
+                            liveSubagentMode = mode
+                        }
                         if let selection = values["modelSelection"] as? [String: Any],
                            let next = selection["next"] as? [String: Any],
                            let provider = next["provider"] as? String,
@@ -696,10 +727,9 @@ private final class RemoteChat: ObservableObject {
                                 .compactMap { usage[$0] as? Int }.reduce(0, +)
                             tokenUsage = "本会话已使用 \(total.formatted()) tokens"
                         }
-                        if let pressure = values["contextPressure"] as? [String: Any],
-                           let window = pressure["contextWindow"] as? Int,
-                           let projected = pressure["projectedTokens"] as? Int {
-                            contextBudget = "上下文可用约 \(max(0, window - projected).formatted()) / \(window.formatted()) tokens"
+                        if let usage = MobileContextUsage.decode(values["contextPressure"] as? [String: Any]) {
+                            contextUsage = usage
+                            contextBudget = usage.detailedText
                         }
                     }
                 } else if value["type"] as? String == "assistant-stream",
@@ -970,11 +1000,13 @@ private final class RemoteChat: ObservableObject {
     /// - Parameter reference: image block reference from the transcript.
     func loadAttachmentImage(_ reference: MobileImageRef) async {
         let id = reference.attachmentID
+        let current = generation
         guard attachmentImages[id] == nil, !loadingAttachments.contains(id) else { return }
         loadingAttachments.insert(id)
         defer { loadingAttachments.remove(id) }
         do {
             let data = try await fetchAttachmentData(reference)
+            guard current == generation else { return }
             guard let thumbnail = MobileImageThumbnail.make(from: data) else { throw ChatFailure.unavailable }
             attachmentImages[id] = UIImage(cgImage: thumbnail)
             failedAttachments.remove(id)
@@ -986,13 +1018,15 @@ private final class RemoteChat: ObservableObject {
         } catch let error as URLError where error.code == .cancelled {
             // The URL session reports task cancellation as a cancelled URL error.
         } catch {
+            guard current == generation else { return }
             let attempts = attachmentRetries[id, default: 0]
             if attempts < 2 {
                 attachmentRetries[id] = attempts + 1
                 Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(1200))
-                    guard let self, self.failedAttachments.contains(id) else { return }
-                    self.failedAttachments.remove(id)
+                    guard let self, self.generation == current,
+                          self.attachmentImages[id] == nil,
+                          !self.failedAttachments.contains(id) else { return }
                     await self.loadAttachmentImage(reference)
                 }
                 return
@@ -1268,7 +1302,6 @@ private final class RemoteChat: ObservableObject {
             for index in lines.indices.reversed() {
                 guard let activity = lines[index].activities.firstIndex(where: { $0.id == callId }) else { continue }
                 lines[index].activities[activity].receive(data)
-                return
             }
             return
         }
@@ -1416,7 +1449,7 @@ private final class RemoteChat: ObservableObject {
 
     /// Sends the saved payload and reports whether the Host accepted it, refused it, or may have accepted it.
     func send(_ submission: MobilePendingSubmission, computer: SavedComputer, sessionId: String,
-              beforeDelivery: () throws -> Void) async -> MobileSendOutcome {
+              subagent: MobileSubagentContext?, beforeDelivery: () throws -> Void) async -> MobileSendOutcome {
         guard !sending, connected else { return .notSent }
         sending = true
         defer { sending = false }
@@ -1443,11 +1476,12 @@ private final class RemoteChat: ObservableObject {
             try await MobileComposerTransport(session: session, origin: origin)
                 .submit(text: submission.trimmedText, attachments: submission.attachments,
                         mode: submission.mode, sessionId: sessionId, requestId: submission.requestId,
-                        delivery: submission.delivery) {
+                        delivery: submission.delivery, imageLimits: imageLimits, subagent: subagent) {
                     try beforeDelivery()
                     attempt.awaitingReceipt = true
                 }
             error = nil
+            MobileHaptics.impact(.light)
             if queueUnavailable { Task { await self.refreshQueue(computer: computer) } }
             return .accepted
         } catch {
@@ -1461,11 +1495,80 @@ private final class RemoteChat: ObservableObject {
         }
     }
 
-    /// Posts a completion or failure alert when the app is not in front.
+    /// Requests an empty-prompt continuation after a continuable generation failure.
+    /// - Parameters:
+    ///   - computer: pairing used for the authenticated request.
+    ///   - sessionId: Session eligible for continuation.
+    func continueGeneration(computer: SavedComputer, sessionId: String) async {
+        guard !continuing, !sending, connected, let ending = continuationEnding,
+              let session, let origin = URL(string: computer.origin) else { return }
+        continuing = true
+        defer { continuing = false }
+        let requestId: String
+        if let pending = pendingContinuation, pending.ending == ending {
+            requestId = pending.requestId
+        } else {
+            requestId = UUID().uuidString
+            pendingContinuation = (ending, requestId)
+        }
+        do {
+            try await MobileComposerTransport(session: session, origin: origin)
+                .continueGeneration(sessionId: sessionId, requestId: requestId)
+            pendingContinuation = nil
+            error = nil
+            MobileHaptics.impact(.light)
+        } catch MobileComposerFailure.hostRejected(let code, let message, _) {
+            pendingContinuation = nil
+            if code == "session/agent-busy" {
+                self.error = "当前回合已不再支持继续"
+                if let baseline = try? await call("session/projections",
+                                                  arguments: ["request": ["sessionId": sessionId]],
+                                                  computer: computer) as? [String: Any] {
+                    composerState.restore(baseline)
+                }
+            } else {
+                self.error = MobileComposerFailure.localizedHostMessage(code: code, fallback: message)
+            }
+        } catch {
+            if (error as? URLError)?.code == .timedOut {
+                self.error = "请求超时，未确认是否继续生成；再次点击不会重复"
+            } else {
+                self.error = "继续生成失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Renames the currently open conversation from inside the chat menu.
+    /// - Parameters:
+    ///   - title: proposed title.
+    ///   - computer: pairing used for the authenticated request.
+    ///   - sessionId: Session to rename.
+    /// - Returns: an error message, or nil on success.
+    func renameSession(to title: String, computer: SavedComputer, sessionId: String) async -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else { return "对话名称需为 1–120 个字符" }
+        do {
+            _ = try await call("session/rename", arguments: ["request": [
+                "sessionId": sessionId, "title": trimmed,
+            ]], computer: computer)
+            MobileHaptics.impact(.light)
+            return nil
+        } catch {
+            return "重命名失败，请重试"
+        }
+    }
+
+    /// Posts a completion or failure alert when the app is not in front, plus subtle foreground haptics.
     /// - Parameter event: the committed `turn/end` event.
     private func notifyTurnEnd(_ event: [String: Any]) {
         guard let data = event["data"] as? [String: Any],
-              let computer, let sessionId, let kind = (data["reason"] as? [String: Any])?["kind"] as? String else { return }
+              let computer, let sessionId,
+              let kind = (data["reason"] as? [String: Any])?["kind"] as? String else { return }
+        if kind == "completed" {
+            MobileHaptics.notify(.success)
+        } else if kind == "error" {
+            MobileHaptics.notify(.error)
+        }
         let sessionTitle = self.sessionTitle ?? "点点够"
         let reply = lines.last(where: { $0.role == "assistant" })?.text ?? ""
         Task {
@@ -1496,16 +1599,33 @@ private final class RemoteChat: ObservableObject {
         } catch { self.error = "操作失败：\(error.localizedDescription)" }
     }
 
-    func cancel(computer: SavedComputer, sessionId: String) async {
+    func cancel(computer: SavedComputer, sessionId: String, subagent: MobileSubagentContext? = nil) async {
         guard !cancelling else { return }
         cancelling = true
+        MobileHaptics.impact(.medium)
         do {
-            _ = try await call("session/cancel", arguments: ["request": ["sessionId": sessionId]], computer: computer)
+            if let subagent, let session, let origin = URL(string: computer.origin) {
+                try await MobileComposerTransport(session: session, origin: origin)
+                    .interruptSubagent(childSessionId: subagent.childSessionId)
+            } else {
+                _ = try await call("session/cancel", arguments: ["request": ["sessionId": sessionId]], computer: computer)
+            }
             error = nil
             if queueUnavailable { await refreshQueue(computer: computer) }
         } catch {
             cancelling = false
             self.error = "停止失败，请重试"
+        }
+    }
+
+    /// Reads the Host's `speech/catalog` snapshot quietly so cloud STT availability is cached ahead of mic taps.
+    /// - Parameter computer: paired computer to query.
+    func loadSpeechCatalog(computer: SavedComputer) async {
+        do {
+            let value = try await call("speech/catalog", arguments: [:], computer: computer)
+            speechCatalog = MobileSpeechCatalog.parse(value)
+        } catch {
+            speechCatalog = nil
         }
     }
 
@@ -1534,6 +1654,14 @@ private final class RemoteChat: ObservableObject {
                                        message: error?["message"] as? String)
         }
         return result["value"] ?? NSNull()
+    }
+
+    private func loadModelCatalog(computer: SavedComputer) async throws -> Any {
+        do {
+            return try await call("models/catalog", arguments: [:], computer: computer)
+        } catch {
+            return try await call("session/modelCatalog", arguments: [:], computer: computer)
+        }
     }
 
     private func decodeReplyValue<Value: Decodable>(_ value: Any, as type: Value.Type) throws -> Value {
@@ -1711,7 +1839,9 @@ private final class RemoteChat: ObservableObject {
               value.kind != .text || value.before != nil && value.after != nil && value.coarse != nil
                 && value.hunks?.allSatisfy({ hunk in
                   hunk.oldStart >= 1 && hunk.newStart >= 1 && hunk.oldLines >= 0 && hunk.newLines >= 0
-                    && hunk.lines.allSatisfy { $0.hasPrefix("+") || $0.hasPrefix("-") || $0.hasPrefix(" ") }
+                    && hunk.lines.allSatisfy {
+                        $0.hasPrefix("+") || $0.hasPrefix("-") || $0.hasPrefix(" ") || $0.hasPrefix("\\")
+                    }
               }) == true else { throw MobileReplyFailure.invalidData }
         return value
     }
@@ -1848,7 +1978,7 @@ private final class RemoteChat: ObservableObject {
         settingsLoading = true
         defer { settingsLoading = false }
         do {
-            async let modelValue = call("session/modelCatalog", arguments: [:], computer: computer)
+            async let modelValue = loadModelCatalog(computer: computer)
             async let permissionValue = call("permissionPresets/catalog", arguments: [:], computer: computer)
             if let catalog = try await modelValue as? [String: Any] {
                 models = MobileModelCatalog.models(from: catalog)
@@ -1880,6 +2010,8 @@ private final class RemoteChat: ObservableObject {
     func refreshBalances(computer: SavedComputer) async {
         let revision = UUID()
         balanceRevision = revision
+        balancesLoading = true
+        defer { if revision == balanceRevision { balancesLoading = false } }
         let provider = selectedModel?.split(separator: "/").first.map(String.init)
         let value = await MobileBalanceSnapshot.load(provider: provider) { method, args in
             try await self.call(method, arguments: args, computer: computer)
@@ -1922,16 +2054,21 @@ private final class RemoteChat: ObservableObject {
         return "\(symbol)\(formatter.string(from: NSDecimalNumber(decimal: value)) ?? amount)"
     }
 
-    /// Applies one model route and reasoning level to the current Session.
+    /// Applies one model route and reasoning level to the current Session or continuable child subagent.
     /// - Parameters:
     ///   - model: route the user chose.
     ///   - effort: reasoning level id; `nil` keeps the model's default level.
     ///   - computer: pairing used for the authenticated request.
     ///   - sessionId: Session receiving the selection.
+    ///   - subagent: optional child subagent context; when present, routes through `subagents/selectModelByUser`.
     /// - Returns: `true` when the Host confirmed the selection.
     func selectModel(_ model: MobileModel, effort: String?, computer: SavedComputer,
-                     sessionId: String) async -> Bool {
+                     sessionId: String, subagent: MobileSubagentContext? = nil) async -> Bool {
         guard selectingModelID == nil else { return false }
+        if let subagent, !subagent.isContinuable {
+            modelSelectionError = subagent.readOnlyNotice
+            return false
+        }
         guard MobileModelCatalog.requiresSelection(currentModel: selectedModel, currentEffort: selectedEffort,
                                                    model: model, effort: effort) else { return true }
         selectingModelID = model.id
@@ -1958,6 +2095,18 @@ private final class RemoteChat: ObservableObject {
                 return true
             }
             #endif
+            if let subagent, let session, let origin = URL(string: computer.origin) {
+                try await MobileComposerTransport(session: session, origin: origin)
+                    .selectSubagentModel(childSessionId: subagent.childSessionId,
+                                         provider: model.provider,
+                                         model: model.model,
+                                         effort: effort)
+                selectedModel = model.id
+                selectedEffort = effort ?? model.defaultEffort
+                funds.providers.removeAll()
+                Task { await refreshBalances(computer: computer) }
+                return true
+            }
             var request: [String: Any] = ["sessionId": sessionId, "provider": model.provider, "model": model.model]
             if let effort { request["reasoningEffort"] = effort }
             _ = try await call("session/selectModel", arguments: ["request": request], computer: computer)
@@ -1967,6 +2116,9 @@ private final class RemoteChat: ObservableObject {
             Task { await refreshBalances(computer: computer) }
             MobileModelPreference.save(model.id, effort: selectedEffort, computerID: computer.id)
             return true
+        } catch MobileComposerFailure.hostRejected(let code, let message, _) {
+            modelSelectionError = MobileComposerFailure.localizedHostMessage(code: code, fallback: message)
+            return false
         } catch {
             modelSelectionError = "未确认模型切换结果，正在重新读取当前模型"
             await retry(computer: computer, sessionId: sessionId)
@@ -2022,7 +2174,7 @@ private final class RemoteChat: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .unavailable: "连接已失效或服务器不可用"
-            case .pairingExpired: "配对已过期，请从这台 Mac 重新扫码连接"
+            case .pairingExpired: "配对已过期，请从电脑重新扫码连接"
             case .rejected(_, let message): message ?? "此电脑拒绝了这次操作"
             }
         }
@@ -2031,16 +2183,29 @@ private final class RemoteChat: ObservableObject {
 
 private struct MobileForkTarget: Identifiable { let id: String }
 
-/// One image the full-screen viewer was opened for.
+/// One or more images the full-screen viewer was opened for.
 private struct MobileImageViewerTarget: Identifiable {
-    let id: String
-    let reference: MobileImageRef
+    let id = UUID()
+    let references: [MobileImageRef]
+    let initialIndex: Int
+}
+
+/// Non-publishing scroll and lifecycle bookkeeping so high-frequency scroll geometry updates never re-render the chat tree.
+@MainActor
+private final class ChatScrollState: ObservableObject {
+    var topVisibleID: String?
+    var bottomPosition: CGFloat = .infinity
+    var draggingTranscript = false
+    var lastAutoScrollAt = Date.distantPast
+    var suppressAutoScroll = false
+    var connectedSessionID: String?
 }
 
 struct RemoteChatView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .body) private var userBubbleSize: CGFloat = 15.5
     @ObservedObject var connection: MobileConnection
     @EnvironmentObject private var interactions: MobileInteractionCenter
     @State private var computer: SavedComputer
@@ -2052,6 +2217,8 @@ struct RemoteChatView: View {
     let onUnauthorized: () -> Void
     /// Requests a fresh draft after this conversation closes.
     let onNewConversation: () -> Void
+    /// Present when this conversation view displays a direct child subagent Session.
+    let subagent: MobileSubagentContext?
 
     /// Creates one conversation bound to its paired computer.
     /// - Parameters:
@@ -2061,8 +2228,11 @@ struct RemoteChatView: View {
     ///   - title: initial title before the Host reports one.
     ///   - project: project label shown under the title.
     ///   - onUnauthorized: called when the pairing no longer authenticates.
+    ///   - onNewConversation: requests a fresh draft after closing.
+    ///   - subagent: optional child subagent context when opened from a parent Session.
     init(connection: MobileConnection, computer: SavedComputer, sessionId: String, title: String,
-         project: String, onUnauthorized: @escaping () -> Void, onNewConversation: @escaping () -> Void = {}) {
+         project: String, onUnauthorized: @escaping () -> Void, onNewConversation: @escaping () -> Void = {},
+         subagent: MobileSubagentContext? = nil) {
         _connection = ObservedObject(wrappedValue: connection)
         _computer = State(initialValue: computer)
         self.sessionId = sessionId
@@ -2070,356 +2240,313 @@ struct RemoteChatView: View {
         self.project = project
         self.onUnauthorized = onUnauthorized
         self.onNewConversation = onNewConversation
+        self.subagent = subagent
     }
     @StateObject private var chat = RemoteChat()
     @StateObject private var voice = MobileVoiceInput()
+    @StateObject private var readAloud = MobileReadAloudPlayer()
+    @StateObject private var scrollState = ChatScrollState()
     @State private var voiceBaseDraft = ""
-    @State private var recommendationPrefill: String?
-    @State private var draftFromRecommendation = false
     @State private var draft = ""
-    @State private var recommendationDraft = MobileRecommendationDraft()
     @State private var showingWorkspace = false
     @State private var showingSettings = false
     @State private var showingSubagents = false
     @State private var showingModels = false
-    @State private var modelPickerDetent: PresentationDetent = .height(320)
+    @State private var modelPickerDetent: PresentationDetent = .medium
     @State private var viewerTarget: MobileImageViewerTarget?
     @State private var editingQueueItem: MobileQueuedItem?
     @State private var removingQueueItem: MobileQueuedItem?
     @State private var queueDraft = ""
+    @State private var queueSaving = false
+    @FocusState private var queueEditFocused: Bool
     @State private var draftSaveTask: Task<Void, Never>?
     @State private var sendTask: Task<Void, Never>?
     @State private var pendingSubmission: MobilePendingSubmission?
     @State private var draftStorageError: String?
     @State private var draftLoaded = false
     /// Whether a message sent while a turn runs waits in the queue or steers that turn.
-    @AppStorage("mobile.followUp.delivery") private var followUpDelivery = MobilePromptDelivery.queue.rawValue
+    @AppStorage(MobilePreferences.followUpDeliveryKey) private var followUpDelivery = MobilePromptDelivery.queue.rawValue
+    /// Whether the optional compact context-window usage pill is shown inside the chat.
+    @AppStorage(MobilePreferences.showContextUsageKey) private var showContextUsage = false
+    /// Preferred speech-to-text engine (`auto`, `host`, or `onDevice`).
+    @AppStorage(MobilePreferences.voiceEngineKey) private var voiceEngineRaw = MobileVoiceEngine.auto.rawValue
     @State private var effortTarget: MobileModel?
     @State private var effortDismissPicker = false
     @StateObject private var additions = MobileComposerAdditions()
     @State private var pendingPermission: RemotePermission?
+    @State private var pendingComposerPermission: RemotePermission?
     @State private var confirmingGoalClear = false
     @State private var editingGoal = false
     @State private var goalDraft = ""
+    @State private var showingRename = false
+    @State private var renameDraft = ""
+    @State private var renameSaving = false
+    @State private var renameError: String?
+    @FocusState private var renameFocused: Bool
+    @State private var toastMessage: String?
+    @State private var showingSearch = false
+    @State private var searchQuery = ""
+    @State private var searchMatchIndex = 0
+    @State private var cachedSearchMatches: [String] = []
+    @FocusState private var searchFocused: Bool
     @FocusState private var composerFocused: Bool
     @State private var followingLatest = true
-    /// Transcript row currently at the top of the reading viewport.
-    @State private var topVisibleID: String?
     /// Row to restore the next time this conversation finishes loading.
     @State private var savedAnchorID: String?
     @State private var restoredReadingPosition = false
     @State private var bottomVisible = true
-    @State private var bottomPosition = CGFloat.infinity
     @State private var readingComposer = false
     @State private var forkTarget: MobileForkTarget?
+    @State private var subagentTarget: MobileSubagentContext?
     @State private var showingFiles = false
-    @State private var draggingTranscript = false
     @State private var scrollRequestCount = 0
-    @State private var lastAutoScrollAt = Date.distantPast
     private let bottomAnchor = "chat-bottom"
 
+    private var effectiveSubagent: MobileSubagentContext? {
+        guard let subagent else { return nil }
+        let resolvedMode = chat.liveSubagentMode ?? subagent.mode
+        return MobileSubagentContext(
+            parentSessionId: subagent.parentSessionId,
+            childSessionId: subagent.childSessionId,
+            mode: resolvedMode,
+            displayName: subagent.displayName)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 19, weight: .semibold))
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("返回")
-                .mobileGlass(in: Circle(), interactive: true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(chatTitle).font(.system(size: 17, weight: .semibold)).lineLimit(1)
-                    Text("\(project) · \(computer.name)")
-                        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                HStack(spacing: 0) {
-                    Button {
-                        dismiss()
-                        onNewConversation()
-                    } label: {
-                        Image(systemName: "square.and.pencil").font(.system(size: 19))
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("新建对话")
-                    Menu {
-                        Button("模型、权限与额度") { showingSettings = true }
-                        Button("浏览文件") { showingFiles = true }
-                        Button("完整工作区") { showingWorkspace = true }
-                    } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 20, weight: .medium))
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("更多")
-                }
-                .mobileGlass(in: Capsule(), interactive: true)
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-            ScrollViewReader { reader in
-                GeometryReader { viewport in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            LazyVStack(alignment: .leading, spacing: 10) {
-                                if chat.loading { ProgressView().frame(maxWidth: .infinity).padding(.top, 60) }
-                                if chat.lines.isEmpty && !chat.loading {
-                                    VStack(spacing: 10) {
-                                        Image(systemName: "bubble.left.and.exclamationmark.bubble.right")
-                                            .font(.system(size: 28))
-                                            .foregroundStyle(.tertiary)
-                                        Text(chat.error ?? "会话记录没有加载出来")
-                                            .font(.callout)
+        ScrollViewReader { reader in
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            if chat.loading { chatLoadingSkeleton }
+                            if chat.lines.isEmpty && !chat.loading {
+                                chatEmptyState
+                            }
+                            if chat.hasOlderHistory {
+                                Button {
+                                    let anchor = scrollState.topVisibleID
+                                    scrollState.suppressAutoScroll = true
+                                    followingLatest = false
+                                    Task {
+                                        await chat.loadOlderHistory(computer: computer, sessionId: sessionId)
+                                        try? await Task.sleep(for: .milliseconds(60))
+                                        if let anchor { reader.scrollTo(anchor, anchor: .top) }
+                                        scrollState.suppressAutoScroll = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        if chat.loadingOlderHistory {
+                                            ProgressView().controlSize(.mini)
+                                        }
+                                        Text(chat.loadingOlderHistory ? "正在加载更早消息…" : "加载更早消息")
+                                            .font(.caption.weight(.medium))
                                             .foregroundStyle(.secondary)
-                                            .multilineTextAlignment(.center)
-                                        Button("重新加载") {
-                                            Task { await chat.retry(computer: computer, sessionId: sessionId) }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .accessibilityIdentifier("reloadEmptyTranscript")
                                     }
-                                    .frame(maxWidth: .infinity, minHeight: 260)
-                                    .padding(.horizontal, 24)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
-                                if chat.hasOlderHistory {
-                                    Button {
-                                        let anchor = topVisibleID
-                                        Task {
-                                            await chat.loadOlderHistory(computer: computer, sessionId: sessionId)
-                                            if let anchor { reader.scrollTo(anchor, anchor: .top) }
+                                .buttonStyle(.plain)
+                                .disabled(chat.loadingOlderHistory)
+                                .accessibilityIdentifier("loadOlderHistory")
+                            }
+                            ForEach(chat.displayLines, id: \.presentationID) { line in
+                                chatRow(line)
+                                    .id(line.presentationID)
+                                    .background {
+                                        GeometryReader { row in
+                                            Color.clear.preference(key: TranscriptRowOffsets.self,
+                                                value: [line.presentationID: row.frame(in: .named("chatTranscript")).minY])
                                         }
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            if chat.loadingOlderHistory {
-                                                ProgressView().controlSize(.mini)
-                                            }
-                                            Text(chat.loadingOlderHistory ? "正在加载更早消息…" : "加载更早消息")
-                                                .font(.caption)
-                                        }
-                                        .frame(maxWidth: .infinity, minHeight: 44)
-                                        .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(chat.loadingOlderHistory)
-                                    .accessibilityIdentifier("loadOlderHistory")
-                                }
-                                ForEach(chat.displayLines, id: \.presentationID) { line in
-                                    chatRow(line)
-                                        .id(line.presentationID)
-                                        .background {
-                                            GeometryReader { row in
-                                                Color.clear.preference(key: TranscriptRowOffsets.self,
-                                                    value: [line.presentationID: row.frame(in: .named("chatTranscript")).minY])
-                                            }
-                                        }
+                            }
+                        }
+                        if chat.liveActive && chat.liveText.isEmpty
+                            && !chat.displayLines.contains(where: { $0.role == "process" })
+                            && !chat.displayLines.contains(where: { $0.role == "turn" }) {
+                            Label("正在思考", systemImage: "sparkle")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if interactions.isAwaitingDecision(sessionId: sessionId)
+                            && !chat.lines.contains(where: { $0.role == "turn" && $0.endedAt == nil }) {
+                            Label("等待你的确认", systemImage: "hand.raised")
+                                .font(.caption).foregroundStyle(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .accessibilityIdentifier("awaitingDecisionBanner")
+                        }
+                        Color.clear.frame(height: 1)
+                            .id(bottomAnchor)
+                            .background {
+                                GeometryReader { anchor in
+                                    Color.clear.preference(key: ChatBottomPreference.self,
+                                                           value: anchor.frame(in: .named("chatTranscript")))
                                 }
                             }
-                            if chat.liveActive && chat.liveText.isEmpty
-                                && !chat.displayLines.contains(where: { $0.role == "process" })
-                                && !chat.displayLines.contains(where: { $0.role == "turn" }) {
-                                Label("正在思考", systemImage: "sparkle")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 16)
+                }
+                .coordinateSpace(name: "chatTranscript")
+                .accessibilityIdentifier("chatTranscript")
+                .refreshable { await chat.resume(computer: computer, sessionId: sessionId) }
+                .scrollDismissesKeyboard(.interactively)
+                .onPreferenceChange(TranscriptRowOffsets.self) { offsets in
+                    guard !offsets.isEmpty else { return }
+                    let ordered = offsets.sorted { $0.value < $1.value }
+                    // The first row whose top edge is still at or below the viewport's top edge.
+                    scrollState.topVisibleID = (ordered.first { $0.value >= 0 } ?? ordered.last)?.key
+                }
+                .onPreferenceChange(ChatBottomPreference.self) { frame in
+                    guard !frame.isNull, !frame.isEmpty else { return }
+                    let movedTowardBottom = frame.minY < scrollState.bottomPosition
+                    scrollState.bottomPosition = frame.minY
+                    let isVisible = frame.minY <= viewport.size.height + 12 && frame.maxY >= 0
+                    if isVisible != bottomVisible {
+                        bottomVisible = isVisible
+                    }
+                    if isVisible && movedTowardBottom && !scrollState.draggingTranscript {
+                        if !followingLatest { followingLatest = true }
+                        if readingComposer {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                readingComposer = false
                             }
-                            if interactions.isAwaitingDecision(sessionId: sessionId) {
-                                Label("等待你的确认", systemImage: "hand.raised")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .accessibilityIdentifier("awaitingDecisionBanner")
-                            }
-                            Color.clear.frame(height: 1)
-                                .id(bottomAnchor)
-                                .background {
-                                    GeometryReader { anchor in
-                                        Color.clear.preference(key: ChatBottomPreference.self,
-                                                               value: anchor.frame(in: .named("chatTranscript")))
-                                    }
-                                }
                         }
-                        .padding(.horizontal, 16).padding(.vertical, 16)
-                    }
-                    .mask(
-                        LinearGradient(stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.035),
-                            .init(color: .black, location: 1),
-                        ], startPoint: .top, endPoint: .bottom))
-                    .coordinateSpace(name: "chatTranscript")
-                    .accessibilityIdentifier("chatTranscript")
-                    .refreshable { await chat.retry(computer: computer, sessionId: sessionId) }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onPreferenceChange(TranscriptRowOffsets.self) { offsets in
-                        guard !offsets.isEmpty else { return }
-                        let ordered = offsets.sorted { $0.value < $1.value }
-                        // The first row whose top edge is still at or below the viewport's top edge.
-                        topVisibleID = (ordered.first { $0.value >= 0 } ?? ordered.last)?.key
-                    }
-                    .onPreferenceChange(ChatBottomPreference.self) { frame in
-                        guard !frame.isNull, !frame.isEmpty else { return }
-                        let movedTowardBottom = frame.minY < bottomPosition
-                        bottomPosition = frame.minY
-                        bottomVisible = frame.minY <= viewport.size.height && frame.maxY >= 0
-                        if bottomVisible && movedTowardBottom && !draggingTranscript {
-                            followingLatest = true
-                            savedAnchorID = nil
-                            MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
-                        }
-                        if followingLatest && !bottomVisible { reader.scrollTo(bottomAnchor, anchor: .bottom) }
-                    }
-                    .simultaneousGesture(DragGesture().onChanged { gesture in
-                        draggingTranscript = true
-                        if abs(gesture.translation.height) > 12 && abs(gesture.translation.height) > abs(gesture.translation.width) {
-                            readingComposer = true
-                        }
-                        followingLatest = false
-                    }.onEnded { gesture in
-                        draggingTranscript = false
-                        if readingComposer { composerFocused = false }
-                        if gesture.translation.height < 0 && bottomVisible {
-                            followingLatest = true
-                            savedAnchorID = nil
-                            MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
-                        } else if !followingLatest, let topVisibleID {
-                            savedAnchorID = topVisibleID
-                            MobileReadingPosition.save(topVisibleID, computerID: computer.id, sessionID: sessionId)
-                        }
-                    })
-                    .onChange(of: chat.lines) { _ in
-                        restoreReadingPositionIfNeeded(reader: reader)
-                        scrollToNewest(reader: reader)
-                    }
-                    .onChange(of: chat.liveText) { _ in
-                        scrollToNewest(reader: reader)
-                    }
-                    .onChange(of: chat.loading) { loading in
-                        guard !loading else { return }
-                        restoreReadingPositionIfNeeded(reader: reader)
-                        if followingLatest { reader.scrollTo(bottomAnchor, anchor: .bottom) }
-                    }
-                    .onChange(of: viewport.size.height) { _ in
-                        if followingLatest { reader.scrollTo(bottomAnchor, anchor: .bottom) }
-                    }
-                    .onChange(of: scrollRequestCount) { _ in
-                        followingLatest = true
                         savedAnchorID = nil
                         MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
-                        withAnimation { reader.scrollTo(bottomAnchor, anchor: .bottom) }
                     }
-                    .overlay(alignment: .bottomTrailing) {
-                        if !bottomVisible && !followingLatest && !chat.loading {
-                            Button {
-                                followingLatest = true
-                                savedAnchorID = nil
-                                MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
-                                withAnimation { reader.scrollTo(bottomAnchor, anchor: .bottom) }
-                            } label: {
+                    if followingLatest && !isVisible && !scrollState.suppressAutoScroll {
+                        scrollToNewest(reader: reader)
+                    }
+                }
+                .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { gesture in
+                    let vertical = abs(gesture.translation.height) > abs(gesture.translation.width) * 1.2
+                    guard vertical else { return }
+                    scrollState.draggingTranscript = true
+                    if gesture.translation.height > 28 && !readingComposer {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            readingComposer = true
+                        }
+                    }
+                    if gesture.translation.height > 12 && followingLatest {
+                        followingLatest = false
+                    }
+                }.onEnded { gesture in
+                    let wasDragging = scrollState.draggingTranscript
+                    scrollState.draggingTranscript = false
+                    guard wasDragging else { return }
+                    if readingComposer && gesture.translation.height > 28 {
+                        composerFocused = false
+                    }
+                    if gesture.translation.height < 0 && bottomVisible {
+                        followingLatest = true
+                        if readingComposer {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                readingComposer = false
+                            }
+                        }
+                        savedAnchorID = nil
+                        MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
+                    } else if !followingLatest, let topID = scrollState.topVisibleID {
+                        savedAnchorID = topID
+                        MobileReadingPosition.save(topID, computerID: computer.id, sessionID: sessionId)
+                    }
+                })
+                .onChange(of: chat.lines) { _ in
+                    if showingSearch { recomputeSearchMatches() }
+                    restoreReadingPositionIfNeeded(reader: reader)
+                    if !scrollState.suppressAutoScroll {
+                        scrollToNewest(reader: reader)
+                    }
+                }
+                .onChange(of: chat.liveText) { _ in
+                    scrollToNewest(reader: reader)
+                }
+                .onChange(of: chat.loading) { loading in
+                    guard !loading else { return }
+                    if showingSearch { recomputeSearchMatches() }
+                    restoreReadingPositionIfNeeded(reader: reader)
+                    if followingLatest { reader.scrollTo(bottomAnchor, anchor: .bottom) }
+                }
+                .onChange(of: viewport.size.height) { _ in
+                    if followingLatest {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            reader.scrollTo(bottomAnchor, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: scrollRequestCount) { _ in
+                    followingLatest = true
+                    if readingComposer {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            readingComposer = false
+                        }
+                    }
+                    savedAnchorID = nil
+                    MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
+                    withAnimation { reader.scrollTo(bottomAnchor, anchor: .bottom) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !bottomVisible && !followingLatest && !chat.loading {
+                        Button {
+                            followingLatest = true
+                            savedAnchorID = nil
+                            MobileReadingPosition.clear(computerID: computer.id, sessionID: sessionId)
+                            MobileHaptics.selection()
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                                readingComposer = false
+                                reader.scrollTo(bottomAnchor, anchor: .bottom)
+                            }
+                        } label: {
+                            if chat.running || chat.liveActive {
+                                HStack(spacing: 6) {
+                                    Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                                    Text("新回复").font(.caption.weight(.semibold))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
+                                .mobileGlass(in: Capsule(), interactive: true)
+                            } else {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .frame(width: 44, height: 44)
                                     .contentShape(Circle())
+                                    .mobileGlass(in: Circle(), interactive: true)
                             }
-                            .buttonStyle(.plain)
-                            .mobileGlass(in: Circle(), interactive: true)
-                            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-                            .accessibilityLabel("回到最新")
-                            .accessibilityIdentifier("chatJumpToLatest")
-                            .padding(16)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("回到最新")
+                        .accessibilityIdentifier("chatJumpToLatest")
+                        .padding(16)
+                        .transition(.scale(scale: 0.84).combined(with: .opacity))
+                    }
+                }
+                .animation(.snappy(duration: 0.22), value: !bottomVisible && !followingLatest && !chat.loading)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    chatHeader
+                    if showingSearch {
+                        chatSearchBar(reader: reader)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
             }
-            if let error = chat.error {
-                HStack(spacing: 8) {
-                    Text(error).font(.caption).foregroundStyle(.orange)
-                    if !chat.reconnecting && !chat.connected {
-                        Button("重试") {
-                            Task { await chat.retry(computer: computer, sessionId: sessionId) }
-                        }
-                        .font(.caption)
-                        .frame(minHeight: 44)
-                    }
-                }
-                .padding(.horizontal, 16)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                chatBottomArea
             }
-            VStack(alignment: .leading, spacing: 8) {
-                draftDeliveryFeedback
-                if let statusError = chat.composerStatusError {
-                    Text(statusError).font(.caption).foregroundStyle(.orange)
-                }
-                if let voiceError = voice.error {
-                    Text(voiceError).font(.caption).foregroundStyle(.orange)
-                }
-                if chat.planActive && additions.mode != .plan {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Label("方案模式", systemImage: "list.bullet")
-                            Spacer()
-                            Button("退出方案模式") {
-                                Task { await chat.composerCommand("/plan off", computer: computer, sessionId: sessionId) }
-                            }
-                            .disabled(chat.sending)
-                        }
-                        .font(.caption).frame(minHeight: 44)
-                        if chat.planPending {
-                            Text("方案模式切换将在下一条消息生效")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    if let seconds = chat.silentSeconds(now: context.date) {
-                        HStack(spacing: 8) {
-                            Text(MobileSilenceLabel.text(seconds: seconds))
-                                .font(.caption).foregroundStyle(.orange)
-                            Spacer(minLength: 8)
-                            Button("停止") {
-                                Task { await chat.cancel(computer: computer, sessionId: sessionId) }
-                            }
-                            .font(.caption).foregroundStyle(.secondary).frame(minHeight: 44)
-                            Button("重新同步") {
-                                Task { await chat.retry(computer: computer, sessionId: sessionId) }
-                            }
-                            .font(.caption).frame(minHeight: 44)
-                            .accessibilityIdentifier("resyncSilentChat")
-                        }
-                    }
-                }
-                if chat.toolOutputUnavailable && chat.running {
-                    HStack {
-                        Text("实时输出服务暂不可用，工具最终结果仍会显示")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("重新连接") { Task { await chat.retry(computer: computer, sessionId: sessionId) } }
-                            .font(.caption).frame(minHeight: 44)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    if let objective = chat.goalObjective {
-                        GoalCardView(objective: objective, phase: chat.goalPhase,
-                                     roundsStarted: chat.goalRoundsStarted, maxRounds: chat.goalMaxRounds,
-                                     sending: chat.sending,
-                                     onPrimary: { runPrimaryGoalAction(objective) },
-                                     onEdit: {
-                                         goalDraft = objective
-                                         editingGoal = true
-                                     },
-                                     onEnd: { confirmingGoalClear = true })
-                    }
-                    queueStrip
-                    MobileComposerAttachmentStrip(additions: additions)
-                    if voice.recording || voice.starting {
-                        recordingBar
-                    } else {
-                        composerCard
-                    }
-                }
-            }
-            .padding(.horizontal, 15).padding(.bottom, 10)
         }
+        .mobileToast($toastMessage, topPadding: 64)
         .background(Color(uiColor: .systemBackground))
         .toolbar(.hidden, for: .navigationBar)
+        .mobileSwipeBackEnabled()
         .task(id: sessionId) {
             restoreDraft()
             savedAnchorID = MobileReadingPosition.load(computerID: computer.id, sessionID: sessionId)
@@ -2432,29 +2559,57 @@ struct RemoteChatView: View {
                     await chat.unregisterLiveActivity(activityId: activityId)
                 }
             }
-            await chat.connect(computer: computer, sessionId: sessionId)
-            await chat.loadSettings(computer: computer)
-            await chat.loadFeedback(computer: computer)
+            voice.onAutoFinalized = { transcript in
+                draft = mergedVoiceDraft(transcript)
+            }
+            if scrollState.connectedSessionID != sessionId || (!chat.connected && !chat.reconnecting) {
+                scrollState.connectedSessionID = sessionId
+                readAloud.observeStatus(computer: computer)
+                await chat.connect(computer: computer, sessionId: sessionId)
+                await chat.loadSettings(computer: computer)
+                await chat.loadSpeechCatalog(computer: computer)
+                await chat.loadFeedback(computer: computer)
+            }
         }
         .fullScreenCover(item: $forkTarget) { target in
             RemoteChatView(connection: connection, computer: computer, sessionId: target.id,
-                           title: "分支对话", project: project, onUnauthorized: onUnauthorized)
+                           title: "分支对话", project: project, onUnauthorized: onUnauthorized,
+                           onNewConversation: {
+                               forkTarget = nil
+                               dismiss()
+                               onNewConversation()
+                           })
+        }
+        .fullScreenCover(item: $subagentTarget) { target in
+            RemoteChatView(connection: connection, computer: computer, sessionId: target.childSessionId,
+                           title: target.displayName, project: project, onUnauthorized: onUnauthorized,
+                           onNewConversation: {
+                               subagentTarget = nil
+                               dismiss()
+                               onNewConversation()
+                           },
+                           subagent: target)
         }
         .fullScreenCover(item: $viewerTarget) { target in
-            MobileImageViewer(reference: target.reference,
-                              thumbnail: chat.attachmentImage(target.reference),
-                              loader: { await chat.attachmentData(target.reference) })
+            MobileImageViewer(references: target.references,
+                              initialIndex: target.initialIndex,
+                              thumbnail: { chat.attachmentImage($0) },
+                              loader: { await chat.attachmentData($0) })
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active { saveDraftNow() }
             if phase == .background { backgroundedAt = .now }
-            if phase == .active { Task { await chat.loadSettings(computer: computer) } }
             if phase == .active {
-                // iOS suspends the socket in the background; a connection that still looks open may deliver nothing.
+                // Sequence reconnect before settings refresh so disconnect does not invalidate the settings request.
                 let stale = MobileResumePolicy.mustReconnect(backgroundedAt: backgroundedAt)
                 backgroundedAt = nil
-                if !chat.loading && (stale || !chat.connected) {
-                    Task { await chat.resume(computer: computer, sessionId: sessionId) }
+                Task {
+                    if !chat.loading && (stale || !chat.connected) {
+                        await chat.resume(computer: computer, sessionId: sessionId)
+                    }
+                    await chat.loadSettings(computer: computer)
+                    await chat.loadSpeechCatalog(computer: computer)
+                    readAloud.refreshStatus(computer: computer)
                 }
             }
         }
@@ -2462,31 +2617,35 @@ struct RemoteChatView: View {
             guard let updated = items.first(where: { $0.id == computer.id }),
                   updated.connectionURL != computer.connectionURL else { return }
             computer = updated
+            readAloud.refreshStatus(computer: updated)
         }
-        .onChange(of: draft) { value in
-            if value != recommendationPrefill { draftFromRecommendation = false }
+        .onChange(of: draft) { _ in
             scheduleDraftSave()
         }
         .onChange(of: additions.mode) { _ in scheduleDraftSave() }
         .onChange(of: additions.attachments) { _ in saveDraftNow() }
-        .onChange(of: chat.running) { _ in updateLiveActivity() }
-        .onChange(of: chat.liveActivityDetail) { _ in updateLiveActivity() }
-        .onChange(of: chat.nextPrompts) { _ in applyRecommendation() }
-        .onChange(of: voice.error) { message in
-            guard let message else { return }
-            chat.error = message
+        .onChange(of: chat.running) { _ in
+            updateLiveActivity()
         }
-        .onChange(of: chat.running) { running in
-            if !running { applyRecommendation() }
+        .onChange(of: chat.liveActivityDetail) { _ in updateLiveActivity() }
+        .onChange(of: chat.sessionTitle) { _ in
+            if chat.running { updateLiveActivity() }
         }
         .onDisappear {
+            saveDraftNow()
+            MobileReadingPosition.save(followingLatest ? nil : scrollState.topVisibleID,
+                                       computerID: computer.id, sessionID: sessionId)
+            // Keep the chat socket and image loader alive while presenting an in-chat full-screen image viewer, fork, or child subagent.
+            guard viewerTarget == nil && forkTarget == nil && subagentTarget == nil else { return }
             sendTask?.cancel()
             voice.cancel()
-            saveDraftNow()
-            MobileReadingPosition.save(followingLatest ? nil : topVisibleID,
-                                       computerID: computer.id, sessionID: sessionId)
+            readAloud.leave(sessionId: sessionId)
+            readAloud.disconnect()
+            scrollState.connectedSessionID = nil
             chat.disconnect()
-            if #available(iOS 16.1, *) { MobileLiveActivity.end() }
+            if #available(iOS 16.1, *) {
+                MobileLiveActivity.leaveChat(sessionId: sessionId, stillRunning: chat.running)
+            }
         }
         .alert("清除当前目标？", isPresented: $confirmingGoalClear) {
             Button("取消", role: .cancel) {}
@@ -2494,6 +2653,21 @@ struct RemoteChatView: View {
                 Task { await chat.composerCommand("/goal clear", computer: computer, sessionId: sessionId) }
             }
         } message: { Text("清除后将停止自动追求此目标，已有对话会保留") }
+        .confirmationDialog("切换为完全权限？", isPresented: Binding(
+            get: { pendingComposerPermission != nil },
+            set: { if !$0 { pendingComposerPermission = nil } }
+        ), titleVisibility: .visible) {
+            if let permission = pendingComposerPermission {
+                Button("确认切换为 \(permission.name)", role: .destructive) {
+                    pendingComposerPermission = nil
+                    MobileHaptics.notify(.warning)
+                    Task { await chat.selectPermission(permission, computer: computer, sessionId: sessionId) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingComposerPermission = nil }
+        } message: {
+            Text(pendingComposerPermission?.description ?? "开启完全权限后，工具操作将不再逐项请求批准。")
+        }
         #if DEBUG
         .overlay(alignment: .topLeading) {
             HStack {
@@ -2519,41 +2693,119 @@ struct RemoteChatView: View {
                 DshWebView(url: url, sessionId: sessionId, onUnauthorized: onUnauthorized)
             }
         }
-        .mobileComposerActions(additions, computer: computer, planActive: chat.planActive) {
+        .mobileComposerActions(additions, computer: computer, planActive: chat.planActive,
+                               imageLimits: chat.imageLimits,
+                               allowPlanAndGoal: effectiveSubagent == nil,
+                               onPluginsChanged: {
+                                   readAloud.refreshStatus(computer: computer)
+                                   Task { await chat.loadSpeechCatalog(computer: computer) }
+                               }) {
             Task { await chat.composerCommand("/plan off", computer: computer, sessionId: sessionId) }
         }
+        .sheet(isPresented: $showingRename) {
+            let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            NavigationStack {
+                Form {
+                    Section {
+                        TextField("对话名称", text: $renameDraft)
+                            .focused($renameFocused)
+                            .submitLabel(.done)
+                            .onSubmit { submitChatRename() }
+                            .disabled(renameSaving)
+                        if let renameError {
+                            Label(renameError, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    } footer: {
+                        HStack {
+                            Text("名称最多 120 个字符")
+                            Spacer()
+                            Text("\(trimmed.count)/120")
+                                .monospacedDigit()
+                                .foregroundStyle(trimmed.count > 120 ? .red : .secondary)
+                        }
+                    }
+                }
+                .navigationTitle("重命名对话")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { showingRename = false }
+                            .disabled(renameSaving)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if renameSaving {
+                            ProgressView()
+                        } else {
+                            Button("保存") { submitChatRename() }
+                                .disabled(trimmed.isEmpty || trimmed.count > 120)
+                        }
+                    }
+                }
+                .onAppear {
+                    renameError = nil
+                    renameFocused = true
+                }
+            }
+            .interactiveDismissDisabled(renameSaving)
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(item: $editingQueueItem) { item in
+            let trimmed = queueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             NavigationStack {
                 Form {
                     Section("排队消息") {
-                        TextField("消息内容", text: $queueDraft, axis: .vertical).lineLimit(1...8)
+                        TextField("消息内容", text: $queueDraft, axis: .vertical)
+                            .lineLimit(2...8)
+                            .focused($queueEditFocused)
+                            .disabled(queueSaving)
+                        if let error = chat.queueError {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                 }
                 .navigationTitle("编辑排队消息")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") { editingQueueItem = nil }
+                            .disabled(queueSaving)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") {
-                            let text = queueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !text.isEmpty else { return }
-                            editingQueueItem = nil
-                            Task {
-                                await chat.updateQueue(item, action: .edit(text), computer: computer,
-                                                       sessionId: sessionId)
+                        if queueSaving {
+                            ProgressView()
+                        } else {
+                            Button("保存") {
+                                guard !trimmed.isEmpty else { return }
+                                queueSaving = true
+                                Task {
+                                    await chat.updateQueue(item, action: .edit(trimmed), computer: computer,
+                                                           sessionId: sessionId)
+                                    queueSaving = false
+                                    if chat.queueError == nil {
+                                        MobileHaptics.notify(.success)
+                                        editingQueueItem = nil
+                                    } else {
+                                        MobileHaptics.notify(.error)
+                                    }
+                                }
                             }
+                            .disabled(trimmed.isEmpty)
                         }
-                        .disabled(queueDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
+                .onAppear {
+                    chat.queueError = nil
+                    queueEditFocused = true
+                }
             }
-        }
-        .confirmationDialog("结束并清除目标？", isPresented: $confirmingGoalClear, titleVisibility: .visible) {
-            Button("结束并清除", role: .destructive) { runGoalCommand("/goal clear") }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("目标会停止推进并从会话中移除；已完成的聊天记录不受影响。")
+            .interactiveDismissDisabled(queueSaving)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .alert("编辑目标", isPresented: $editingGoal) {
             TextField("目标", text: $goalDraft)
@@ -2583,7 +2835,13 @@ struct RemoteChatView: View {
         }
         .sheet(isPresented: $showingModels) {
             modelPicker
-                .task { await chat.refreshBalances(computer: computer) }
+                .task {
+                    if chat.models.isEmpty {
+                        await chat.loadSettings(computer: computer)
+                    } else {
+                        await chat.refreshBalances(computer: computer)
+                    }
+                }
         }
         .sheet(isPresented: $showingFiles) {
             MobileFileBrowserView(
@@ -2592,12 +2850,18 @@ struct RemoteChatView: View {
         }
         .sheet(isPresented: $showingSubagents) {
             MobileSubagentSheet(entries: chat.subagents,
-                                activities: chat.lines.flatMap(\.activities))
+                                activities: chat.lines.flatMap(\.activities),
+                                onOpen: { entry in
+                                    if let target = MobileSubagentContext.from(entry: entry, parentSessionId: sessionId) {
+                                        readAloud.stop()
+                                        subagentTarget = target
+                                    }
+                                })
         }
         .sheet(isPresented: $showingSettings) {
             NavigationStack {
                 Form {
-                    Section("模型") {
+                    Section {
                         if chat.models.isEmpty { Text("暂无可选模型").foregroundStyle(.secondary) }
                         ForEach(chat.models) { model in
                             Button {
@@ -2605,10 +2869,16 @@ struct RemoteChatView: View {
                             } label: {
                                 modelSelectionRow(model)
                             }
-                            .disabled(chat.selectingModelID != nil || !chat.connected)
+                            .disabled(chat.selectingModelID != nil || !chat.connected || effectiveSubagent?.isReadOnly == true)
                             .accessibilityLabel(mobileModelDisplayName(model.name, modelID: model.model, provider: model.provider))
                             .accessibilityValue(chat.selectingModelID == model.id ? "正在切换" : chat.selectedModel == model.id ? "当前模型" : "")
                             .accessibilityHint("\(model.provider)/\(model.model)")
+                        }
+                    } header: {
+                        Text("模型")
+                    } footer: {
+                        if let activeSubagent = effectiveSubagent {
+                            Text(activeSubagent.isReadOnly ? activeSubagent.readOnlyNotice : "切换模型仅影响当前子智能体，不会改变主会话默认模型。")
                         }
                     }
                     if let error = chat.modelSelectionError { Text(error).foregroundStyle(.orange) }
@@ -2619,47 +2889,153 @@ struct RemoteChatView: View {
                         }
                     }
                     Section {
-                        if chat.permissions.isEmpty { Text("暂无权限选项").foregroundStyle(.secondary) }
-                        ForEach(chat.permissions) { permission in
-                            Button {
-                                pendingPermission = permission
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading) {
-                                        Text(permission.name).foregroundStyle(.primary)
-                                        if !permission.description.isEmpty {
-                                            Text(permission.description).font(.caption).foregroundStyle(.secondary)
+                        Picker("语音输入引擎", selection: $voiceEngineRaw) {
+                            ForEach(MobileVoiceEngine.allCases, id: \.rawValue) { engine in
+                                Text(engine.title).tag(engine.rawValue)
+                            }
+                        }
+                        if let provider = chat.speechCatalog?.selectedProvider, chat.speechCatalog?.canRecordOnHost == true {
+                            HStack {
+                                Text("电脑端语音服务")
+                                Spacer()
+                                Text("已就绪 · \(provider.shortBadge)")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                        } else {
+                            HStack {
+                                Text("电脑端语音服务")
+                                Spacer()
+                                Text("未就绪（自动用本机听写）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if !readAloud.status.voices.isEmpty {
+                            ForEach(readAloud.status.voices, id: \.self) { voiceId in
+                                let selected = readAloud.status.voice == voiceId
+                                let sampleState = readAloud.samplePhase(for: voiceId)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        Task {
+                                            if await readAloud.selectVoice(voiceId, computer: computer) {
+                                                MobileHaptics.selection()
+                                            }
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text("朗读音色 · \(MobileReadAloudStatus.localizedVoiceName(voiceId))")
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            if selected {
+                                                Image(systemName: "checkmark")
+                                                    .foregroundStyle(Color.accentColor)
+                                            }
                                         }
                                     }
+                                    .buttonStyle(.plain)
+                                    Button {
+                                        readAloud.toggleSample(voice: voiceId, language: "zh", computer: computer)
+                                    } label: {
+                                        if sampleState == .loading {
+                                            ProgressView().controlSize(.mini).frame(width: 44, height: 28)
+                                        } else {
+                                            Text(sampleState == .playing ? "停止" : "试听")
+                                                .font(.caption.weight(.medium))
+                                                .frame(minWidth: 44, minHeight: 28)
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        } else if readAloud.status.state == .signInRequired {
+                            Text("朗读功能需在电脑端登录 DeepSeek 账号或配置 API Key")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("语音与朗读")
+                    } footer: {
+                        Text(MobilePreferences.voiceEngine(from: voiceEngineRaw).subtitle)
+                    }
+                    if effectiveSubagent == nil {
+                        Section {
+                            if chat.permissions.isEmpty { Text("暂无权限选项").foregroundStyle(.secondary) }
+                            ForEach(chat.permissions) { permission in
+                                Button {
+                                    pendingPermission = permission
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading) {
+                                            Text(permission.name).foregroundStyle(.primary)
+                                            if !permission.description.isEmpty {
+                                                Text(permission.description).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        if chat.selectedPermission == permission.id {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                }
+                            }
+                        } header: {
+                            Text("访问权限")
+                        } footer: {
+                            Text("选项来自电脑端权限目录；切换只影响当前会话。")
+                        }
+                    }
+                    Section("模型额度") {
+                        HStack {
+                            Text("账号余额")
+                            Spacer()
+                            Text(chat.funds.account ?? "暂不可用")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(chat.balanceDetails.enumerated()), id: \.offset) { _, detail in
+                            Text(detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        let apiProviders = Array(Set(chat.models.map(\.provider).filter { $0 != "deepseek-account" }
+                            + Array(chat.funds.providers.keys))).sorted()
+                        if apiProviders.isEmpty {
+                            HStack {
+                                Text("API 余额")
+                                Spacer()
+                                Text("暂不可用").foregroundStyle(.secondary)
+                            }
+                        } else {
+                            ForEach(apiProviders, id: \.self) { provider in
+                                HStack {
+                                    Text(apiProviders.count == 1 ? "API 余额" : "API · \(provider)")
                                     Spacer()
-                                    if chat.selectedPermission == permission.id { Image(systemName: "checkmark") }
+                                    Text(chat.funds.providers[provider] ?? "暂不可用")
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                         }
-                    } header: {
-                        Text("访问权限")
-                    } footer: {
-                        Text("选项来自这台 Mac 的权限目录；切换只影响当前会话。")
-                    }
-                    Section("模型额度") {
-                        Text("账号余额 \(chat.funds.account ?? "暂不可用")")
-                        Text("API 余额 \(chat.funds.providers["deepseek-official"] ?? "暂不可用")")
-                        ForEach(Array(chat.balanceDetails.enumerated()), id: \.offset) { _, detail in
-                            Text(detail).font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let budget = chat.contextBudget { Text(budget).font(.caption).foregroundStyle(.secondary) }
-                        if let usage = chat.tokenUsage { Text(usage).font(.caption).foregroundStyle(.secondary) }
+                        if let budget = chat.contextBudget { Text(budget).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                        if let usage = chat.tokenUsage { Text(usage).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                     }
                     if chat.settingsLoading { ProgressView() }
                 }
                 .navigationTitle("会话设置")
-                .toolbar { Button("完成") { showingSettings = false } }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showingSettings = false }
+                    }
+                }
                 .confirmationDialog("切换访问权限", isPresented: Binding(
                     get: { pendingPermission != nil },
                     set: { if !$0 { pendingPermission = nil } }
                 ), titleVisibility: .visible) {
                     if let permission = pendingPermission {
-                        Button("切换为 \(permission.name)") {
+                        Button("切换为 \(permission.name)",
+                               role: permission.id == "danger-full-access" ? .destructive : nil) {
                             Task { await chat.selectPermission(permission, computer: computer, sessionId: sessionId) }
                             pendingPermission = nil
                         }
@@ -2675,6 +3051,363 @@ struct RemoteChatView: View {
                 Button("取消", role: .cancel) { effortTarget = nil }
             } message: { Text(effortDialogMessage) }
         }
+    }
+
+    private func submitChatRename() {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120, !renameSaving else { return }
+        renameSaving = true
+        renameError = nil
+        Task {
+            let message = await chat.renameSession(to: trimmed, computer: computer, sessionId: sessionId)
+            renameSaving = false
+            if let message {
+                renameError = message
+                MobileHaptics.notify(.error)
+            } else {
+                MobileHaptics.notify(.success)
+                showingRename = false
+                toastMessage = "已更新对话名称"
+            }
+        }
+    }
+
+    private var chatHeader: some View {
+        HStack(spacing: 10) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
+            .mobileGlass(in: Circle(), interactive: true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(chatTitle)
+                        .font(.headline)
+                        .lineLimit(1)
+                    if let activeSubagent = effectiveSubagent {
+                        Text(activeSubagent.headerBadge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(activeSubagent.isContinuable ? Color.accentColor : Color.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background((activeSubagent.isContinuable ? Color.accentColor : Color.secondary).opacity(0.12),
+                                        in: Capsule())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(chat.connected ? Color.green : (chat.reconnecting || chat.loading ? Color.orange : Color.red))
+                        .frame(width: 6, height: 6)
+                        .accessibilityLabel(chat.connected ? "已连接" : (chat.reconnecting ? "重连中" : "未连接"))
+                    Text("\(project) · \(computer.name)\(computer.usingFallback ? " · 中继" : "")")
+                        .lineLimit(1)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if showContextUsage, let usage = chat.contextUsage {
+                    Text(usage.compactText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(usage.isLow ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("chatContextUsagePill")
+                }
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                if effectiveSubagent == nil {
+                    Button {
+                        MobileHaptics.selection()
+                        dismiss()
+                        onNewConversation()
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建对话")
+                    .mobileGlass(in: Circle(), interactive: true)
+                }
+                Menu {
+                    Button {
+                        showingSettings = true
+                    } label: { Label("模型、语音与设置", systemImage: "slider.horizontal.3") }
+                    Button {
+                        showingFiles = true
+                    } label: { Label("浏览文件", systemImage: "folder") }
+                    Button {
+                        showingWorkspace = true
+                    } label: { Label("完整工作区", systemImage: "safari") }
+                    Divider()
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) { showingSearch = true }
+                        composerFocused = false
+                        recomputeSearchMatches()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(120))
+                            searchFocused = true
+                        }
+                    } label: { Label("搜索对话内容", systemImage: "magnifyingglass") }
+                    if effectiveSubagent == nil {
+                        Button {
+                            renameDraft = chat.sessionTitle ?? title
+                            showingRename = true
+                        } label: { Label("重命名对话", systemImage: "pencil") }
+                    }
+                    Button {
+                        UIPasteboard.general.string = sessionId
+                        MobileHaptics.impact(.light)
+                        toastMessage = "已复制会话 ID"
+                    } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
+                    Button {
+                        Task { await chat.resume(computer: computer, sessionId: sessionId) }
+                    } label: { Label("重新同步对话", systemImage: "arrow.clockwise") }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .medium))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("更多")
+                .mobileGlass(in: Circle(), interactive: true)
+            }
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
+    private var chatBottomArea: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            draftDeliveryFeedback
+            if let error = chat.error, !chat.lines.isEmpty || chat.loading {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(error).font(.caption).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    if !chat.reconnecting && !chat.connected {
+                        Button("重试") {
+                            Task { await chat.retry(computer: computer, sessionId: sessionId) }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                    } else if !chat.reconnecting {
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) { chat.error = nil }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭错误提示")
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            if let statusError = chat.composerStatusError {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle.fill").font(.caption).foregroundStyle(.orange)
+                    Text(statusError).font(.caption).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) { chat.composerStatusError = nil }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭状态提示")
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            if let voiceError = voice.error {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.slash.fill").font(.caption).foregroundStyle(.orange)
+                    Text(voiceError).font(.caption).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Button {
+                        voice.clearError()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭语音提示")
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            if let readAloudNotice = readAloud.notice {
+                HStack(spacing: 6) {
+                    Image(systemName: "speaker.slash.fill").font(.caption).foregroundStyle(.orange)
+                    Text(readAloudNotice).font(.caption).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Button {
+                        readAloud.clearNotice()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭朗读提示")
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            if chat.planActive && additions.mode != .plan && effectiveSubagent == nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "list.bullet")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.indigo)
+                        Text("方案模式")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("退出方案模式") {
+                            Task { await chat.composerCommand("/plan off", computer: computer, sessionId: sessionId) }
+                        }
+                        .font(.caption.weight(.medium))
+                        .frame(minHeight: 40)
+                        .disabled(chat.sending)
+                    }
+                    if chat.planPending {
+                        Text("方案模式切换将在下一条消息生效")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(Color.indigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            if chat.running {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    if let seconds = chat.silentSeconds(now: context.date) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "clock.badge.exclamationmark")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text(MobileSilenceLabel.text(seconds: seconds))
+                                .font(.caption).foregroundStyle(.primary)
+                            Spacer(minLength: 8)
+                            Button("停止") {
+                                Task { await chat.cancel(computer: computer, sessionId: sessionId, subagent: effectiveSubagent) }
+                            }
+                            .font(.caption).foregroundStyle(.secondary).frame(minHeight: 44)
+                            Button("重新同步") {
+                                Task { await chat.retry(computer: computer, sessionId: sessionId) }
+                            }
+                            .font(.caption.weight(.semibold)).frame(minHeight: 44)
+                            .accessibilityIdentifier("resyncSilentChat")
+                        }
+                        .padding(.horizontal, 12)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                }
+            }
+            if chat.toolOutputUnavailable && chat.running {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("实时输出服务暂不可用，工具最终结果仍会显示")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("重新连接") { Task { await chat.retry(computer: computer, sessionId: sessionId) } }
+                        .font(.caption.weight(.medium)).frame(minHeight: 44)
+                }
+                .padding(.horizontal, 12)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                subagentStrip
+                if effectiveSubagent == nil, !chat.running, chat.continuationEnding != nil, chat.queuedItems.isEmpty {
+                    continuationBanner
+                }
+                if effectiveSubagent == nil, let objective = chat.goalObjective {
+                    GoalCardView(objective: objective, phase: chat.goalPhase,
+                                 roundsStarted: chat.goalRoundsStarted, maxRounds: chat.goalMaxRounds,
+                                 sending: chat.sending,
+                                 onPrimary: { runPrimaryGoalAction(objective) },
+                                 onEdit: {
+                                     goalDraft = objective
+                                     editingGoal = true
+                                 },
+                                 onEnd: { confirmingGoalClear = true })
+                }
+                queueStrip
+                if let activeSubagent = effectiveSubagent, activeSubagent.isReadOnly {
+                    HStack(spacing: 8) {
+                        Image(systemName: "eye")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text(activeSubagent.readOnlyNotice)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if chat.running {
+                            Button("停止") {
+                                Task { await chat.cancel(computer: computer, sessionId: sessionId, subagent: activeSubagent) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .disabled(chat.cancelling || !chat.connected)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .mobileGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .accessibilityIdentifier("subagentReadOnlyBanner")
+                } else {
+                    MobileComposerAttachmentStrip(additions: additions)
+                    Group {
+                        if voice.recording || voice.starting || voice.finalizing {
+                            recordingBar
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            composerCard
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(.snappy(duration: 0.22), value: voice.recording || voice.starting || voice.finalizing)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
     private var modelPicker: some View {
@@ -2709,9 +3442,9 @@ struct RemoteChatView: View {
                                 Text(provider == "deepseek-account" ? "账号模型" : "API 模型 · \(provider)")
                                 Spacer(minLength: 8)
                                 Text(chat.balance(for: provider)
-                                     ?? (chat.funds.account == nil && chat.funds.providers.isEmpty
+                                     ?? (chat.balancesLoading || chat.settingsLoading
                                          ? "余额加载中…" : "余额暂不可用"))
-                                    .font(.caption)
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .textCase(nil)
                             }
@@ -2720,9 +3453,13 @@ struct RemoteChatView: View {
                 }
                 .navigationTitle("选择模型")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { showingModels = false } }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showingModels = false }
+                    }
+                }
             }
-            .presentationDetents([.height(320), .large], selection: $modelPickerDetent)
+            .presentationDetents([.medium, .large], selection: $modelPickerDetent)
             .presentationDragIndicator(.visible)
             .confirmationDialog("选择思考深度", isPresented: effortDialog, titleVisibility: .visible) {
                 effortOptions()
@@ -2777,7 +3514,8 @@ struct RemoteChatView: View {
     private func chooseModel(_ model: MobileModel, dismissPicker: Bool) {
         guard !model.efforts.isEmpty else {
             Task {
-                if await chat.selectModel(model, effort: nil, computer: computer, sessionId: sessionId),
+                if await chat.selectModel(model, effort: nil, computer: computer, sessionId: sessionId,
+                                          subagent: effectiveSubagent),
                    dismissPicker { showingModels = false }
             }
             return
@@ -2793,7 +3531,8 @@ struct RemoteChatView: View {
         let dismissPicker = effortDismissPicker
         effortTarget = nil
         Task {
-            if await chat.selectModel(model, effort: effort.id, computer: computer, sessionId: sessionId),
+            if await chat.selectModel(model, effort: effort.id, computer: computer, sessionId: sessionId,
+                                      subagent: effectiveSubagent),
                dismissPicker { showingModels = false }
         }
     }
@@ -2816,6 +3555,228 @@ struct RemoteChatView: View {
         return "\(mobileModelDisplayName(model.name, modelID: model.model, provider: model.provider))：档位越高，思考越深、用时越长"
     }
 
+    private func recomputeSearchMatches() {
+        let entries = chat.displayLines.map { line -> MobileTranscriptSearch.Entry in
+            var parts: [String] = []
+            if !line.text.isEmpty { parts.append(line.text) }
+            if let reasoning = line.reasoning, !reasoning.isEmpty { parts.append(reasoning) }
+            for activity in line.activities {
+                parts.append(activity.detail)
+                if let output = activity.output, !output.isEmpty { parts.append(output) }
+            }
+            return MobileTranscriptSearch.Entry(id: line.presentationID, text: parts.joined(separator: "\n"))
+        }
+        cachedSearchMatches = MobileTranscriptSearch.matchIDs(in: entries, query: searchQuery)
+        if cachedSearchMatches.isEmpty {
+            searchMatchIndex = 0
+        } else if searchMatchIndex >= cachedSearchMatches.count {
+            searchMatchIndex = cachedSearchMatches.count - 1
+        }
+    }
+
+    private var activeSearchMatchID: String? {
+        guard showingSearch, !cachedSearchMatches.isEmpty else { return nil }
+        let safe = min(max(0, searchMatchIndex), cachedSearchMatches.count - 1)
+        return cachedSearchMatches[safe]
+    }
+
+    private func chatSearchBar(reader: ScrollViewProxy) -> some View {
+        let matches = cachedSearchMatches
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("搜索对话内容", text: $searchQuery)
+                    .font(.subheadline)
+                    .focused($searchFocused)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        if let target = activeSearchMatchID {
+                            followingLatest = false
+                            withAnimation { reader.scrollTo(target, anchor: .center) }
+                        }
+                    }
+                    .onChange(of: searchQuery) { _ in
+                        searchMatchIndex = 0
+                        recomputeSearchMatches()
+                        if let first = cachedSearchMatches.first {
+                            followingLatest = false
+                            withAnimation { reader.scrollTo(first, anchor: .center) }
+                        }
+                    }
+                if !searchQuery.isEmpty {
+                    Text(MobileTranscriptSearch.counterText(index: searchMatchIndex, count: matches.count))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(matches.isEmpty ? .orange : .secondary)
+                        .fixedSize()
+                    Button {
+                        searchQuery = ""
+                        searchMatchIndex = 0
+                        cachedSearchMatches = []
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索词")
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, searchQuery.isEmpty ? 12 : 2)
+            .frame(minHeight: 44)
+            .mobileGlass(in: Capsule())
+            if !trimmed.isEmpty && matches.count > 1 {
+                HStack(spacing: 0) {
+                    Button {
+                        searchMatchIndex = MobileTranscriptSearch.steppedIndex(
+                            current: searchMatchIndex, delta: -1, count: matches.count)
+                        followingLatest = false
+                        MobileHaptics.selection()
+                        withAnimation { reader.scrollTo(matches[searchMatchIndex], anchor: .center) }
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("上一条匹配")
+                    Button {
+                        searchMatchIndex = MobileTranscriptSearch.steppedIndex(
+                            current: searchMatchIndex, delta: 1, count: matches.count)
+                        followingLatest = false
+                        MobileHaptics.selection()
+                        withAnimation { reader.scrollTo(matches[searchMatchIndex], anchor: .center) }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("下一条匹配")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.primary)
+                .mobileGlass(in: Capsule(), interactive: true)
+            }
+            Button("完成") {
+                withAnimation(.snappy(duration: 0.2)) {
+                    showingSearch = false
+                    searchQuery = ""
+                    searchMatchIndex = 0
+                    cachedSearchMatches = []
+                }
+                searchFocused = false
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(minHeight: 44)
+        }
+    }
+
+    private var chatLoadingSkeleton: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Spacer(minLength: 90)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemFill))
+                    .frame(width: 170, height: 42)
+                    .mobileSkeletonShimmer(true)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                RoundedRectangle(cornerRadius: 6).fill(Color(uiColor: .secondarySystemFill)).frame(height: 14)
+                RoundedRectangle(cornerRadius: 6).fill(Color(uiColor: .secondarySystemFill)).frame(height: 14)
+                RoundedRectangle(cornerRadius: 6).fill(Color(uiColor: .secondarySystemFill)).frame(width: 220, height: 14)
+            }
+            .mobileSkeletonShimmer(true)
+            HStack {
+                Spacer(minLength: 110)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemFill))
+                    .frame(width: 140, height: 38)
+                    .mobileSkeletonShimmer(true)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                RoundedRectangle(cornerRadius: 6).fill(Color(uiColor: .secondarySystemFill)).frame(height: 14)
+                RoundedRectangle(cornerRadius: 6).fill(Color(uiColor: .secondarySystemFill)).frame(width: 260, height: 14)
+            }
+            .mobileSkeletonShimmer(true)
+        }
+        .padding(.top, 20)
+        .accessibilityLabel("正在加载对话记录")
+    }
+
+    private var chatEmptyState: some View {
+        VStack(spacing: 14) {
+            if let error = chat.error {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.orange)
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("重新加载") {
+                    Task { await chat.retry(computer: computer, sessionId: sessionId) }
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("reloadEmptyTranscript")
+            } else {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 28))
+                    .foregroundStyle(Color.accentColor.opacity(0.85))
+                    .frame(width: 56, height: 56)
+                    .background(Color.accentColor.opacity(0.10), in: Circle())
+                VStack(spacing: 4) {
+                    Text("开始这段对话")
+                        .font(.headline)
+                    Text("\(project) · \(computer.name)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                VStack(spacing: 8) {
+                    ForEach(["梳理当前项目的目录结构", "检查最近的代码改动", "运行测试并排查问题"], id: \.self) { prompt in
+                        Button {
+                            draft = prompt
+                            readingComposer = false
+                            composerFocused = true
+                            MobileHaptics.selection()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(prompt)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 4)
+                                Image(systemName: "arrow.up.left")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 42)
+                            .background(Color(uiColor: .secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 6)
+                Button("刷新记录") {
+                    Task { await chat.retry(computer: computer, sessionId: sessionId) }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(minHeight: 36)
+                .accessibilityIdentifier("reloadEmptyTranscript")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 280)
+        .padding(.horizontal, 12)
+        .padding(.top, 20)
+    }
+
     private var compactComposer: Bool {
         readingComposer && !composerFocused && !additions.hasAttachments && additions.mode == .message
     }
@@ -2831,14 +3792,18 @@ struct RemoteChatView: View {
             HStack(spacing: 0) {
                 addMenu
                 Button {
-                    readingComposer = false
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        readingComposer = false
+                    }
                     composerFocused = true
                 } label: {
-                    Text(draft.isEmpty ? "在 \(computer.name) 上工作" : draft)
+                    let compactPlaceholder = inlineNextPrompt ?? (effectiveSubagent != nil ? "给子智能体发消息…" : "在 \(computer.name) 上工作")
+                    Text(draft.isEmpty ? compactPlaceholder : draft)
                         .font(.subheadline)
                         .foregroundStyle(draft.isEmpty ? Color.secondary : Color.primary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.6)
+                        .truncationMode(.tail)
+                        .minimumScaleFactor(draft.isEmpty && inlineNextPrompt != nil ? 1.0 : 0.6)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                 }
@@ -2858,7 +3823,9 @@ struct RemoteChatView: View {
                 composerInput.padding(.horizontal, 7)
                 HStack(spacing: 0) {
                     addMenu
-                    permissionButton
+                    if effectiveSubagent == nil {
+                        permissionButton
+                    }
                     HStack(spacing: 4) {
                         modelBadge
                         balanceBadge.layoutPriority(1)
@@ -2885,61 +3852,174 @@ struct RemoteChatView: View {
         if !running.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("进行中").font(.caption).foregroundStyle(.secondary)
+                    Text("进行中").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     Spacer(minLength: 8)
                     Button { showingSubagents = true } label: {
-                        Text("\(chat.subagents.count) 个智能体").font(.caption)
-                            .frame(minHeight: 32)
+                        Text("\(chat.subagents.count) 个智能体").font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(minHeight: 36)
                     }
                     .buttonStyle(.plain)
                 }
                 ForEach(running.prefix(3)) { entry in
-                    Button { showingSubagents = true } label: {
+                    Button {
+                        MobileHaptics.selection()
+                        if let target = MobileSubagentContext.from(entry: entry, parentSessionId: sessionId) {
+                            readAloud.stop()
+                            subagentTarget = target
+                        } else {
+                            showingSubagents = true
+                        }
+                    } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "hourglass")
-                                .font(.caption).foregroundStyle(.secondary)
+                            ProgressView().controlSize(.mini)
                             Text(entry.displayName).font(.subheadline)
                                 .lineLimit(1)
                             Spacer(minLength: 8)
-                            Text("正在刷新状态").font(.caption).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.caption2)
+                            Text(entry.mode == "continuable" ? "可续接" : "运行中").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                         }
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 38)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
-            .mobileGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .padding(.horizontal, 14)
+            .mobileGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 
-    private var composerInput: some View {
-        ZStack(alignment: .leading) {
-            if draft.isEmpty {
-                Text("在 \(computer.name) 上工作")
-                    .font(.subheadline)
-                    .foregroundStyle(Color(uiColor: .placeholderText))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .allowsHitTesting(false)
-            }
-            TextField("", text: $draft, axis: .vertical)
+    /// Action bar for recovering an eligible failed generation without adding a noisy user message.
+    private var continuationBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.clockwise.circle.fill")
                 .font(.subheadline)
-                // A prefilled next-step suggestion must stay fully visible after the keyboard opens.
-                .lineLimit(1...16)
-                .fixedSize(horizontal: false, vertical: true)
-                .focused($composerFocused)
-                .accessibilityIdentifier("chatComposerInput")
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("上轮生成中断").font(.caption.weight(.medium))
+                Text("可从中断处直接继续生成").font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button {
+                Task { await chat.continueGeneration(computer: computer, sessionId: sessionId) }
+            } label: {
+                if chat.continuing {
+                    ProgressView().controlSize(.mini).frame(minWidth: 64, minHeight: 34)
+                } else {
+                    Text("继续生成")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(chat.continuing || chat.sending || !chat.connected)
+            .accessibilityIdentifier("continueGenerationButton")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .mobileGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    /// Contextual grey suggestion shown inside the empty composer until accepted or typed over.
+    private var inlineNextPrompt: String? {
+        guard effectiveSubagent == nil,
+              !chat.running,
+              !voice.recording,
+              !voice.finalizing,
+              pendingSubmission == nil,
+              !additions.hasAttachments,
+              additions.mode == .message else { return nil }
+        let lastUser = chat.lines.last(where: { $0.role == "user" })?.text
+        return chat.nextPrompts.inlineSuggestion(excluding: lastUser)
+    }
+
+    /// Accepts the grey inline suggestion into the editable draft without auto-sending.
+    private func acceptInlineSuggestion(_ suggestion: String) {
+        draft = suggestion
+        readingComposer = false
+        composerFocused = true
+        MobileHaptics.selection()
+    }
+
+    private var composerInput: some View {
+        let suggestion = draft.isEmpty ? inlineNextPrompt : nil
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 4) {
+                ZStack(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        if let suggestion {
+                            Text(suggestion)
+                                .font(.subheadline)
+                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .lineLimit(4)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .onTapGesture { composerFocused = true }
+                                .accessibilityHidden(true)
+                        } else {
+                            Text(effectiveSubagent != nil ? "给子智能体发消息…" : "在 \(computer.name) 上工作")
+                                .font(.subheadline)
+                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.6)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    TextField("", text: $draft, axis: .vertical)
+                        .font(.subheadline)
+                        .lineLimit(1...8)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .focused($composerFocused)
+                        .onTabAcceptSuggestion(suggestion != nil) {
+                            if let suggestion { acceptInlineSuggestion(suggestion) }
+                        }
+                        .accessibilityIdentifier("chatComposerInput")
+                }
+                if !draft.isEmpty {
+                    Button {
+                        draft = ""
+                        saveDraftNow()
+                        MobileHaptics.selection()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空输入")
+                }
+            }
+            if let suggestion {
+                Button {
+                    acceptInlineSuggestion(suggestion)
+                } label: {
+                    Text("点按采用")
+                        .font(.caption)
+                        .foregroundStyle(Color(uiColor: .secondaryLabel))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .frame(minHeight: 32, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("采用建议：\(suggestion)")
+                .accessibilityHint("填入输入框以编辑或发送")
+                .accessibilityIdentifier("nextPromptSuggestion")
+            }
         }
     }
 
     private var modelBadge: some View {
         Button {
             composerFocused = false
-            modelPickerDetent = .height(320)
+            modelPickerDetent = .medium
             showingModels = true
         } label: {
             HStack(spacing: 4) {
@@ -2949,26 +4029,40 @@ struct RemoteChatView: View {
                 Image(systemName: "chevron.down").font(.system(size: 9))
             }
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(.caption2.weight(.medium))
         .foregroundStyle(.secondary)
         .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityLabel("选择模型，当前 \(selectedModelName)")
     }
 
-    /// Keeps the model and balance visible when the composer collapses to one row.
+    /// Keeps the model and balance visible and tappable when the composer collapses to one row.
     private var compactModelBadge: some View {
-        Text(chat.balance ?? "暂不可用")
-            .font(.caption2)
+        Button {
+            composerFocused = false
+            modelPickerDetent = .medium
+            showingModels = true
+        } label: {
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(selectedModelName)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(chat.balance ?? "暂不可用")
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
             .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .layoutPriority(2)
-            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+            .frame(maxWidth: 104, minHeight: 44, alignment: .trailing)
             .contentShape(Rectangle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("模型 \(selectedModelName)，余额 \(chat.balance ?? "暂不可用")")
-            .accessibilityIdentifier("compactModelBadge")
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("模型 \(selectedModelName)，余额 \(chat.balance ?? "暂不可用")")
+        .accessibilityHint("点按切换模型")
+        .accessibilityIdentifier("compactModelBadge")
     }
 
     private var selectedModelName: String {
@@ -2984,7 +4078,7 @@ struct RemoteChatView: View {
     @ViewBuilder private var balanceBadge: some View {
         if chat.selectedModel != nil {
             Text(chat.balance ?? "暂不可用")
-                .font(.system(size: 11))
+                .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -3019,7 +4113,12 @@ struct RemoteChatView: View {
                 set: { id in
                     if let permission = chat.permissions.first(where: { $0.id == id }),
                        chat.selectedPermission != id {
-                        Task { await chat.selectPermission(permission, computer: computer, sessionId: sessionId) }
+                        if permission.id == "danger-full-access" {
+                            pendingComposerPermission = permission
+                        } else {
+                            MobileHaptics.selection()
+                            Task { await chat.selectPermission(permission, computer: computer, sessionId: sessionId) }
+                        }
                     }
                 }
             )) {
@@ -3033,16 +4132,26 @@ struct RemoteChatView: View {
                 }
             }
             Divider()
-            Text("作用范围：当前会话；选项来自这台 Mac 的权限目录")
+            Text("作用范围：当前会话；选项来自电脑端权限目录")
         } label: {
             Image(systemName: "shield.lefthalf.filled")
                 .font(.system(size: 17))
-                .foregroundStyle(.orange)
+                .foregroundStyle(permissionTint(chat.selectedPermission))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .tint(Color(uiColor: .secondaryLabel))
         .accessibilityLabel("访问权限，当前 \(chat.permissions.first { $0.id == chat.selectedPermission }?.name ?? "未知")")
+    }
+
+    private func permissionTint(_ id: String?) -> Color {
+        switch id {
+        case "danger-full-access": return .orange
+        case "read-only": return .green
+        case "auto": return .indigo
+        case "workspace-write": return .accentColor
+        default: return .secondary
+        }
     }
 
     private func permissionSymbol(_ id: String) -> String {
@@ -3069,19 +4178,24 @@ struct RemoteChatView: View {
             Task { draft = mergedVoiceDraft(await voice.stop()) }
             return
         }
+        readAloud.stop()
         voiceBaseDraft = draft
         composerFocused = false
-        Task { await voice.start() }
+        let preference = MobilePreferences.voiceEngine(from: voiceEngineRaw)
+        Task {
+            await voice.start(computer: computer, enginePreference: preference, cachedCatalog: chat.speechCatalog)
+        }
     }
 
     private var voiceButton: some View {
         MobileVoiceButton(voice: voice, action: toggleVoice)
-            .disabled(chat.sending || voice.recording)
+            .disabled(chat.sending || voice.recording || voice.finalizing)
     }
 
     private var recordingBar: some View {
         MobileRecordingBar(
             voice: voice,
+            canSend: chat.connected && !chat.sending,
             onCancel: {
                 voice.cancel()
                 draft = voiceBaseDraft
@@ -3105,41 +4219,61 @@ struct RemoteChatView: View {
     }
 
     private var primaryButton: some View {
-        let stopping = chat.running && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !additions.hasAttachments
+        let hasContent = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || additions.hasAttachments
+        let stopping = chat.running && !hasContent
         let busy = chat.sending || chat.cancelling
-        let enabled = (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || additions.hasAttachments)
+        let enabled = hasContent
             && pendingSubmission == nil && sendTask == nil && !chat.sending && !chat.loading && chat.connected && !additions.importing
             && (additions.mode != .goal || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        return Button {
-            if stopping {
-                Task { await chat.cancel(computer: computer, sessionId: sessionId) }
-                return
+        let stopActive = stopping && chat.connected
+        let delivery = MobilePreferences.delivery(from: followUpDelivery)
+        let runningFollowUp = (chat.queueRunning || chat.running) && hasContent && !stopping
+        let backgroundColor: Color = {
+            if busy { return Color.accentColor }
+            if stopping { return stopActive ? Color.red.opacity(0.90) : Color(uiColor: .tertiaryLabel) }
+            return enabled ? Color.accentColor : Color(uiColor: .tertiaryLabel)
+        }()
+        return HStack(spacing: 4) {
+            if runningFollowUp && !compactComposer {
+                Text(delivery == .steer ? "插话" : "排队")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(delivery == .steer ? Color.orange : Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background((delivery == .steer ? Color.orange : Color.accentColor).opacity(0.12), in: Capsule())
             }
-            primaryButtonSend()
-        } label: {
-            Group {
-                if busy {
-                    ProgressView().tint(.white)
-                } else {
-                    Image(systemName: stopping ? "stop.fill" : "arrow.up")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
+            Button {
+                if stopping {
+                    MobileHaptics.impact(.medium)
+                    Task { await chat.cancel(computer: computer, sessionId: sessionId, subagent: effectiveSubagent) }
+                    return
                 }
+                primaryButtonSend()
+            } label: {
+                Group {
+                    if busy {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: stopping ? "stop.fill" : "arrow.up")
+                            .font(.system(size: stopping ? 13 : 15, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .background(backgroundColor, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .frame(width: 34, height: 34)
-            .background(enabled || stopping || busy ? Color.blue : Color(uiColor: .tertiaryLabel), in: Circle())
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-        }
-        .disabled(busy || (stopping ? !chat.connected : !enabled))
-        .accessibilityLabel(chat.cancelling ? "正在停止" : chat.sending ? "正在发送" : stopping ? "停止运行" : "发送")
-        .contextMenu {
-            if chat.running && !stopping {
-                Button("停止当前任务", role: .destructive) {
-                    Task { await chat.cancel(computer: computer, sessionId: sessionId) }
+            .disabled(busy || (stopping ? !chat.connected : !enabled))
+            .accessibilityLabel(chat.cancelling ? "正在停止" : chat.sending ? "正在发送" : stopping ? "停止运行" : "发送")
+            .contextMenu {
+                if chat.running && !stopping {
+                    Button("停止当前任务", role: .destructive) {
+                        MobileHaptics.impact(.medium)
+                        Task { await chat.cancel(computer: computer, sessionId: sessionId, subagent: effectiveSubagent) }
+                    }
+                    .disabled(busy || !chat.connected)
                 }
-                .disabled(busy || !chat.connected)
             }
         }
     }
@@ -3147,7 +4281,8 @@ struct RemoteChatView: View {
     /// Submits the current composer contents when no earlier delivery needs confirmation.
     private func primaryButtonSend() {
         guard pendingSubmission == nil else { return }
-        let steer = chat.queueRunning && followUpDelivery == MobilePromptDelivery.steer.rawValue
+        let delivery = MobilePreferences.delivery(from: followUpDelivery)
+        let steer = MobilePreferences.shouldSteer(running: chat.queueRunning || chat.running, delivery: delivery)
         let submission = MobilePendingSubmission(text: draft, mode: additions.mode,
                                                  attachments: additions.attachments, delivery: steer ? .steer : .queue)
         guard !submission.trimmedText.isEmpty || !submission.attachments.isEmpty else { return }
@@ -3156,13 +4291,14 @@ struct RemoteChatView: View {
 
     private func send(_ submission: MobilePendingSubmission) {
         guard sendTask == nil, chat.connected,
-              submission.canReplay() else { return }
+              submission.canReplay(isSubagent: effectiveSubagent != nil) else { return }
         scrollRequestCount += 1
         sendTask = Task {
             defer { sendTask = nil }
             var dispatched = submission
             dispatched.awaitingReceipt = true
-            let outcome = await chat.send(submission, computer: computer, sessionId: sessionId) {
+            let outcome = await chat.send(submission, computer: computer, sessionId: sessionId,
+                                          subagent: effectiveSubagent) {
                 try Task.checkCancellation()
                 guard updatePending(dispatched) else { throw MobileComposerFailure.draftStorage }
             }
@@ -3176,8 +4312,6 @@ struct RemoteChatView: View {
                 additions.removeDelivered(Set(submission.attachments.map(\.id)))
                 additions.mode = remaining.mode
                 pendingSubmission = nil
-                draftFromRecommendation = false
-                recommendationPrefill = nil
             case .rejected:
                 updatePending(nil)
             case .notSent, .unconfirmed:
@@ -3194,7 +4328,7 @@ struct RemoteChatView: View {
         if let pendingSubmission, sendTask == nil {
             MobilePendingSubmissionNotice(
                 submission: pendingSubmission,
-                canReplay: pendingSubmission.canReplay(),
+                canReplay: pendingSubmission.canReplay(isSubagent: effectiveSubagent != nil),
                 connected: chat.connected,
                 onRetry: { send(pendingSubmission) },
                 onForget: { updatePending(nil) })
@@ -3237,9 +4371,7 @@ struct RemoteChatView: View {
     private func saveDraftNow() {
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        var value = currentDraft
-        if draftFromRecommendation && value.pending == nil { value.text = "" }
-        writeDraft(value)
+        writeDraft(currentDraft)
     }
 
     @discardableResult
@@ -3268,25 +4400,16 @@ struct RemoteChatView: View {
     private func updateLiveActivity() {
         guard #available(iOS 16.1, *) else { return }
         guard chat.running else {
-            MobileLiveActivity.end()
+            MobileLiveActivity.leaveChat(sessionId: sessionId, stillRunning: false)
             return
         }
         let detail = chat.liveActivityDetail
-        MobileLiveActivity.show(sessionTitle: chat.sessionTitle ?? title, project: project,
+        MobileLiveActivity.show(computerName: computer.name,
+                                sessionId: sessionId,
+                                sessionTitle: chat.sessionTitle ?? title,
+                                project: project,
                                 startedAt: chat.runningStartedAt ?? Date(),
-                                detail: detail.isEmpty ? "正在处理" : detail)
-    }
-
-    /// Places the best actionable suggestion in an empty composer once per turn.
-    private func applyRecommendation() {
-        guard !chat.running, pendingSubmission == nil, !additions.hasAttachments else { return }
-        let lastUser = chat.lines.last(where: { $0.role == "user" })?.text
-        let before = draft
-        draft = recommendationDraft.receiving(chat.nextPrompts, draft: draft, lastUserText: lastUser)
-        if draft != before {
-            recommendationPrefill = draft
-            draftFromRecommendation = true
-        }
+                                detail: detail.isEmpty ? "正在思考…" : detail)
     }
 
     private func inspectProcess() {
@@ -3320,7 +4443,10 @@ struct RemoteChatView: View {
             retry: { chat.retryAttachment($0) },
             error: { chat.attachmentError($0) },
             open: { reference in
-                viewerTarget = MobileImageViewerTarget(id: reference.attachmentID, reference: reference)
+                viewerTarget = MobileImageViewerTarget(references: [reference], initialIndex: 0)
+            },
+            openGallery: { references, index in
+                viewerTarget = MobileImageViewerTarget(references: references, initialIndex: index)
             })
     }
 
@@ -3329,14 +4455,15 @@ struct RemoteChatView: View {
     private func scrollToNewest(reader: ScrollViewProxy) {
         guard followingLatest else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastAutoScrollAt) > 0.2 else { return }
-        lastAutoScrollAt = now
+        guard now.timeIntervalSince(scrollState.lastAutoScrollAt) > 0.2 else { return }
+        scrollState.lastAutoScrollAt = now
         reader.scrollTo(bottomAnchor, anchor: .bottom)
     }
 
     private func chatRow(_ line: ChatLine) -> some View {
-        HStack(alignment: .top) {
-            if line.role == "user" { Spacer(minLength: 45) }
+        let isSearchHighlight = activeSearchMatchID == line.presentationID
+        return HStack(alignment: .top) {
+            if line.role == "user" { Spacer(minLength: 48) }
             if line.role == "process" {
                 ProcessDisclosureView(
                     summary: MobileProcessLabel.countedTitle(activities: line.activities,
@@ -3351,6 +4478,7 @@ struct RemoteChatView: View {
                     reasoning: line.reasoning ?? "",
                     activities: line.activities,
                     toolOutputs: chat.toolOutputs,
+                    attachmentPreview: attachmentPreview,
                     onInspect: inspectProcess,
                     initialExpanded: line.turn.flatMap { turn in
                         line.step.map { chat.processExpanded(turn: turn, step: $0) }
@@ -3360,7 +4488,8 @@ struct RemoteChatView: View {
                         chat.setProcessExpanded(turn: turn, step: step, expanded: value)
                     })
             } else if line.role == "activity" {
-                ActivityGroupView(activities: line.activities, toolOutputs: chat.toolOutputs, onInspect: inspectProcess)
+                ActivityGroupView(activities: line.activities, toolOutputs: chat.toolOutputs,
+                                  attachmentPreview: attachmentPreview, onInspect: inspectProcess)
             } else if line.role == "turn" {
                 TurnProcessView(startedAt: line.startedAt, endedAt: line.endedAt, endReason: line.endReason,
                                 lastActivityAt: line.lastActivityAt,
@@ -3370,7 +4499,8 @@ struct RemoteChatView: View {
                                 onProcessExpandedChange: { _ in },
                                 activities: line.activities, reasoning: nil,
                                 liveReasoning: chat.lines.last(where: { $0.role == "turn" })?.id == line.id
-                                    ? chat.liveReasoning : "", toolOutputs: chat.toolOutputs, onInspect: inspectProcess,
+                                    ? chat.liveReasoning : "", toolOutputs: chat.toolOutputs,
+                                attachmentPreview: attachmentPreview, onInspect: inspectProcess,
                                 showsDisclosure: false)
             } else if line.role == "assistant" {
                 VStack(alignment: .leading, spacing: 4) {
@@ -3407,31 +4537,67 @@ struct RemoteChatView: View {
                     }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .trailing, spacing: 8) {
                     if !line.attachments.isEmpty {
                         MobileMessageAttachmentSummary(attachments: line.attachments, preview: attachmentPreview)
                     }
                     if !line.text.isEmpty {
                         Text(line.text)
-                            .font(.system(size: 16, weight: .medium)).lineSpacing(5)
-                            .foregroundStyle(colorScheme == .dark ? .white : Color(red: 0.05, green: 0.42, blue: 0.76))
+                            .font(.system(size: userBubbleSize, weight: .regular))
+                            .lineSpacing(4)
+                            .foregroundStyle(colorScheme == .dark ? .white : Color(red: 0.05, green: 0.34, blue: 0.66))
                             .textSelection(.enabled)
-                            .padding(.horizontal, 16).padding(.vertical, 12)
-                            .background(colorScheme == .dark ? Color(red: 0.02, green: 0.29, blue: 0.53)
-                                        : Color(red: 0.88, green: 0.95, blue: 1),
-                                        in: RoundedRectangle(cornerRadius: 20))
+                            .padding(.horizontal, 15).padding(.vertical, 11)
+                            .background(colorScheme == .dark ? Color(red: 0.04, green: 0.30, blue: 0.58)
+                                        : Color(red: 0.89, green: 0.95, blue: 1.0),
+                                        in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
                 }
                 .contextMenu {
                     if !line.text.isEmpty {
-                        Button("复制这条消息") { UIPasteboard.general.string = line.text }
+                        Button {
+                            UIPasteboard.general.string = line.text
+                            MobileHaptics.impact(.light)
+                            toastMessage = "已复制消息"
+                        } label: {
+                            Label("复制这条消息", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            draft = draft.isEmpty ? line.text : draft + "\n" + line.text
+                            readingComposer = false
+                            composerFocused = true
+                            MobileHaptics.selection()
+                        } label: {
+                            Label("填入输入框", systemImage: "arrow.uturn.left")
+                        }
                     }
                 }
                 .accessibilityAction(named: "复制这条消息") {
-                    if !line.text.isEmpty { UIPasteboard.general.string = line.text }
+                    if !line.text.isEmpty {
+                        UIPasteboard.general.string = line.text
+                        MobileHaptics.impact(.light)
+                    }
+                }
+                .accessibilityAction(named: "填入输入框") {
+                    if !line.text.isEmpty {
+                        draft = draft.isEmpty ? line.text : draft + "\n" + line.text
+                        readingComposer = false
+                        composerFocused = true
+                    }
                 }
             }
-            if line.role != "user" { Spacer(minLength: 20) }
+        }
+        .padding(.top, line.role == "user" ? 8 : 0)
+        .background {
+            if isSearchHighlight {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.09))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.45), lineWidth: 1.5)
+                    )
+                    .padding(-5)
+            }
         }
     }
 
@@ -3472,20 +4638,31 @@ struct RemoteChatView: View {
                 feedbackBusy: chat.feedbackPending == line.messageID && line.messageID != nil,
                 pendingRating: chat.feedbackPendingRating,
                 feedbackError: line.messageID != nil && issueID == line.messageID ? chat.feedbackError : nil,
-                forkEnabled: line.messageID != nil && chat.forkPending == nil && !chat.forkUnknown.contains(cut),
+                forkEnabled: effectiveSubagent == nil && line.messageID != nil && chat.forkPending == nil && !chat.forkUnknown.contains(cut),
                 forkBusy: chat.forkPending == cut,
                 rate: { rating in
                     if let id = line.messageID { Task { await chat.rateReply(id, rating: rating, computer: computer) } }
                 }, fork: {
                     Task {
-                        if let id = await chat.forkReply(at: cut, computer: computer) { forkTarget = MobileForkTarget(id: id) }
+                        if let id = await chat.forkReply(at: cut, computer: computer) {
+                            readAloud.stop()
+                            forkTarget = MobileForkTarget(id: id)
+                        }
                     }
-                }, retryFeedback: { Task { await chat.loadFeedback(computer: computer) } })
+                }, retryFeedback: { Task { await chat.loadFeedback(computer: computer) } },
+                readAloudAvailable: readAloud.status.isReady && line.messageID != nil && !line.text.isEmpty,
+                readAloudPhase: line.messageID.map { readAloud.phase(forMessageId: $0, sessionId: sessionId) } ?? .idle,
+                toggleReadAloud: {
+                    if let id = line.messageID {
+                        readAloud.toggle(sessionId: sessionId, messageId: id, computer: computer)
+                    }
+                })
             if !delivered.isEmpty {
                 MobileDeliverablesView(files: delivered,
                                        loadFile: { try await chat.loadWorkspaceFile(path: $0) })
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            let showSubagentsHere = !chat.subagents.isEmpty && isLatestCompletedAssistant(line.id)
             if let sequence = replyTurn(line)?.changesSequence {
                 HStack(spacing: 8) {
                     MobileChangesView(sequence: sequence,
@@ -3494,45 +4671,65 @@ struct RemoteChatView: View {
                         loadDiff: { try await chat.fileDiff($0, index: $1, computer: computer) },
                         loadFile: { try await chat.loadWorkspaceFile(path: $0) },
                         fillWidth: true)
-                        .frame(width: 160, height: 32)
-                    if !chat.subagents.isEmpty { subagentChip.frame(width: 160, height: 32) }
+                        .frame(maxWidth: showSubagentsHere ? .infinity : 220, minHeight: 38)
+                    if showSubagentsHere {
+                        subagentChip.frame(maxWidth: .infinity, minHeight: 38)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
-            } else if !chat.subagents.isEmpty {
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if showSubagentsHere {
                 subagentChip
-                    .frame(width: 160, height: 32)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                    .frame(maxWidth: 180, minHeight: 38)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let turn = replyTurn(line), turn.endedAt != nil, let startedAt = turn.startedAt {
-                let seconds = max(0, Int((turn.endedAt! - startedAt) / 1000))
+            if let turn = replyTurn(line), let endedAt = turn.endedAt, let startedAt = turn.startedAt {
+                let seconds = max(0, Int((endedAt - startedAt) / 1000))
+                let outcome = mobileTurnStatus(turn.endReason)
+                let symbol: String = {
+                    switch turn.endReason {
+                    case "aborted": return "stop.circle"
+                    case "error", "interrupted", "max-tokens": return "exclamationmark.circle"
+                    case "blocked": return "pause.circle"
+                    default: return "checkmark.circle"
+                    }
+                }()
+                let tint: Color = (turn.endReason == "error" || turn.endReason == "max-tokens") ? .orange : .secondary
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle").font(.caption2)
-                    Text("回合结束 · 用时 \(MobileDuration.text(seconds))").font(.caption2)
+                    Image(systemName: symbol).font(.caption2)
+                    Text("\(outcome ?? "回合结束") · 用时 \(MobileDuration.text(seconds))").font(.caption2.monospacedDigit())
                 }
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(outcome == nil ? AnyShapeStyle(HierarchicalShapeStyle.tertiary) : AnyShapeStyle(tint))
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityIdentifier("turnTail")
             }
         }
     }
 
+    private func isLatestCompletedAssistant(_ id: Int) -> Bool {
+        chat.lines.last(where: { $0.role == "assistant" && !$0.live })?.id == id
+    }
+
     /// Glass capsule beside the file-change chip.
     private var subagentChip: some View {
-        Button { showingSubagents = true } label: {
+        Button {
+            MobileHaptics.selection()
+            showingSubagents = true
+        } label: {
             HStack(spacing: 6) {
                 Image(systemName: "person.2")
                 Text("\(chat.subagents.count) 个智能体")
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right").font(.system(size: 9))
             }
-            .font(.caption)
+            .font(.caption.weight(.medium))
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 12)
-            .frame(minHeight: 32)
+            .frame(minHeight: 38)
             .frame(maxWidth: .infinity)
+            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MobilePressedButtonStyle())
         .mobileGlass(in: Capsule(), interactive: true)
         .accessibilityIdentifier("subagentChip")
     }
@@ -3555,6 +4752,7 @@ private func mobileActivitySummary(_ activities: [MobileChatActivity]) -> String
 private struct ActivityGroupView: View {
     let activities: [MobileChatActivity]
     let toolOutputs: [String: MobileToolOutput]
+    var attachmentPreview = MobileAttachmentPreviewSource()
 
     private var title: String {
         mobileActivitySummary(activities)
@@ -3566,7 +4764,8 @@ private struct ActivityGroupView: View {
         ProcessDisclosureView(summary: title, symbol: MobileProcessLabel.symbol(activities: activities),
                               running: activities.contains(where: { !$0.finished }),
                               reasoning: "", activities: activities,
-                              toolOutputs: toolOutputs, onInspect: onInspect)
+                              toolOutputs: toolOutputs, attachmentPreview: attachmentPreview,
+                              onInspect: onInspect)
     }
 }
 
@@ -3584,6 +4783,7 @@ private struct TurnProcessView: View {
     let reasoning: String?
     let liveReasoning: String
     let toolOutputs: [String: MobileToolOutput]
+    var attachmentPreview = MobileAttachmentPreviewSource()
     let onInspect: () -> Void
     /// Whether the row also owns the step process disclosure.
     var showsDisclosure = true
@@ -3606,28 +4806,69 @@ private struct TurnProcessView: View {
     }
 
     private func title(now: Date) -> String {
+        let outcome = endedAt == nil ? nil : mobileTurnStatus(endReason)
         guard let startedAt, startedAt > 0 else {
-            return endedAt == nil ? "运行中" : "已结束"
+            if endedAt == nil {
+                return awaitingDecision ? "等待你的确认" : "运行中"
+            }
+            return outcome ?? "已结束"
         }
         let end = endedAt ?? now.timeIntervalSince1970 * 1000
         let duration = MobileDuration.text(max(0, Int((end - startedAt) / 1000)))
-        return endedAt == nil ? "运行 \(duration)" : "用时 \(duration)"
+        if endedAt == nil {
+            return awaitingDecision ? "等待你的确认 · 运行 \(duration)" : "运行 \(duration)"
+        }
+        if let outcome {
+            return "\(outcome) · 用时 \(duration)"
+        }
+        return "用时 \(duration)"
+    }
+
+    private var outcomeColor: Color {
+        if endedAt == nil { return awaitingDecision ? .orange : .primary }
+        switch endReason {
+        case "error", "max-tokens", "interrupted": return .orange
+        default: return .primary
+        }
+    }
+
+    @ViewBuilder
+    private func turnHeaderRow(now: Date) -> some View {
+        HStack(spacing: 6) {
+            if endedAt == nil {
+                if awaitingDecision {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+            } else if endReason == "error" || endReason == "max-tokens" || endReason == "interrupted" {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if endReason == "aborted" {
+                Image(systemName: "stop.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text(title(now: now))
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(outcomeColor)
+                .lineLimit(1)
+                .accessibilityIdentifier("turnElapsed")
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                HStack(spacing: 6) {
-                    if endedAt == nil {
-                        ProgressView().controlSize(.mini)
-                    }
-                    Text(title(now: context.date))
-                        .font(.system(size: 12, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("turnElapsed")
+            if endedAt == nil {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    turnHeaderRow(now: context.date)
                 }
+            } else {
+                turnHeaderRow(now: .now)
             }
             if showsDisclosure {
                 Divider()
@@ -3636,8 +4877,9 @@ private struct TurnProcessView: View {
                     running: endedAt == nil,
                     reasoning: [reasoning, liveReasoning.isEmpty ? nil : liveReasoning]
                         .compactMap { $0 }.joined(separator: "\n\n"),
-                    activities: [], toolOutputs: toolOutputs, onInspect: onInspect,
-                    initialExpanded: processExpanded, onExpandedChange: onProcessExpandedChange)
+                    activities: [], toolOutputs: toolOutputs, attachmentPreview: attachmentPreview,
+                    onInspect: onInspect, initialExpanded: processExpanded,
+                    onExpandedChange: onProcessExpandedChange)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3656,6 +4898,7 @@ private struct ProcessDisclosureView: View {
     let reasoning: String
     let activities: [MobileChatActivity]
     let toolOutputs: [String: MobileToolOutput]
+    let attachmentPreview: MobileAttachmentPreviewSource
     let onInspect: () -> Void
     let onExpandedChange: ((Bool) -> Void)?
     @State private var collapseVersion = 0
@@ -3664,7 +4907,9 @@ private struct ProcessDisclosureView: View {
 
     init(summary: String, symbol: String = "list.bullet.clipboard", running: Bool = false, reasoning: String,
          activities: [MobileChatActivity],
-         toolOutputs: [String: MobileToolOutput], onInspect: @escaping () -> Void,
+         toolOutputs: [String: MobileToolOutput],
+         attachmentPreview: MobileAttachmentPreviewSource = MobileAttachmentPreviewSource(),
+         onInspect: @escaping () -> Void,
          initialExpanded: Bool = false, onExpandedChange: ((Bool) -> Void)? = nil) {
         self.summary = summary
         self.symbol = symbol
@@ -3672,6 +4917,7 @@ private struct ProcessDisclosureView: View {
         self.reasoning = reasoning
         self.activities = activities
         self.toolOutputs = toolOutputs
+        self.attachmentPreview = attachmentPreview
         self.onInspect = onInspect
         self.onExpandedChange = onExpandedChange
         _expanded = State(initialValue: initialExpanded)
@@ -3683,119 +4929,137 @@ private struct ProcessDisclosureView: View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 onInspect()
-                expanded.toggle()
+                withAnimation(.snappy(duration: 0.22)) {
+                    expanded.toggle()
+                }
+                MobileHaptics.selection()
                 onExpandedChange?(expanded)
             } label: {
-                HStack {
+                HStack(spacing: 8) {
                     Label(summary, systemImage: symbol)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .monospacedDigit()
                         .mobileShimmering(running)
                     Spacer(minLength: 8)
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .rotationEffect(.degrees(expanded ? 0 : -90))
                 }
-                .font(.system(size: 12))
+                .font(.caption.weight(.medium))
                 .imageScale(.small)
-                .frame(minHeight: 32)
+                .frame(minHeight: 40)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded {
-                if !reasoning.isEmpty {
-                    Text(reasoning).font(.system(size: 13)).lineLimit(4)
-                }
-                ForEach(Array(activities.suffix(3))) { activity in
-                    VStack(alignment: .leading, spacing: 4) {
-                        activityRow(activity, preview: true)
-                        if let output = previewOutput(activity) {
-                            Text(output)
-                                .font(.system(.caption, design: .monospaced)).lineLimit(2)
-                                .accessibilityIdentifier("liveToolPreview")
+                VStack(alignment: .leading, spacing: 8) {
+                    if !reasoning.isEmpty {
+                        Text(reasoning)
+                            .font(.footnote)
+                            .lineLimit(4)
+                    }
+                    ForEach(Array(activities.suffix(3))) { activity in
+                        VStack(alignment: .leading, spacing: 4) {
+                            activityRow(activity, preview: true)
+                            if let output = previewOutput(activity) {
+                                Text(output)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .lineLimit(2)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color(uiColor: .secondarySystemBackground),
+                                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .accessibilityIdentifier("liveToolPreview")
+                            }
                         }
                     }
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 4) { detailButton; collapseButton }
+                    } else {
+                        HStack { detailButton; Spacer(); collapseButton }
+                    }
                 }
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 4) { detailButton; collapseButton }
-                } else {
-                    HStack { detailButton; Spacer(); collapseButton }
+                .padding(.leading, 8)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.primary.opacity(0.10))
+                        .frame(width: 2)
                 }
+                .transition(.opacity)
             }
         }
         .foregroundStyle(.secondary)
         .sheet(isPresented: $showingDetails) {
-            VStack(spacing: 0) {
-                processHeader.padding(.horizontal, 16).padding(.vertical, 8)
-                Divider()
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(activities) { activity in
-                            ProcessActivityDetail(activity: activity, liveJobs: activity.jobIDs.compactMap { toolOutputs[$0] },
-                                collapseVersion: collapseVersion, initiallyExpanded: activities.count <= 3 && collapseVersion == 0)
-                        }
-                        if !reasoning.isEmpty {
-                            DisclosureGroup("思考过程", isExpanded: $reasoningExpanded) {
-                                Text(reasoning).font(.body).textSelection(.enabled).padding(.top, 8)
-                                    .accessibilityIdentifier("processFullReasoning")
+            NavigationStack {
+                VStack(spacing: 0) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(activities) { activity in
+                                ProcessActivityDetail(activity: activity, liveJobs: activity.jobIDs.compactMap { toolOutputs[$0] },
+                                    attachmentPreview: attachmentPreview,
+                                    collapseVersion: collapseVersion, initiallyExpanded: activities.count <= 3 && collapseVersion == 0)
+                            }
+                            if !reasoning.isEmpty {
+                                DisclosureGroup("思考过程", isExpanded: $reasoningExpanded) {
+                                    Text(reasoning).font(.body).textSelection(.enabled).padding(.top, 8)
+                                        .accessibilityIdentifier("processFullReasoning")
+                                }
+                                .padding(12)
+                                .background(Color(uiColor: .secondarySystemBackground),
+                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding()
+                    .accessibilityIdentifier("processDetailScroll")
+                    #if DEBUG
+                    if let advanceFixture {
+                        Button("追加测试输出", action: advanceFixture).accessibilityIdentifier("advanceDetailOutput")
+                            .frame(minHeight: 44).padding(.horizontal)
+                    }
+                    #endif
                 }
-                .accessibilityIdentifier("processDetailScroll")
-                #if DEBUG
-                if let advanceFixture {
-                    Button("追加测试输出", action: advanceFixture).accessibilityIdentifier("advanceDetailOutput")
-                        .frame(minHeight: 44).padding(.horizontal)
+                .background(Color(uiColor: .systemBackground))
+                .navigationTitle("执行过程")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("全部收起") {
+                            collapseVersion += 1
+                            reasoningExpanded = false
+                            MobileHaptics.selection()
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showingDetails = false }
+                            .accessibilityLabel("关闭过程详情")
+                    }
                 }
-                #endif
             }
-            .background(Color(uiColor: .systemBackground))
             .presentationDetents([.medium, .large], selection: $detailDetent)
             .presentationDragIndicator(.visible)
         }
     }
 
-    private var processHeader: some View {
-        VStack(spacing: 4) {
-            if dynamicTypeSize.isAccessibilitySize {
-                Text("执行过程").font(.headline).foregroundStyle(.primary).accessibilityAddTraits(.isHeader)
-                HStack { collapseAllButton; Spacer(); closeDetailsButton }
-            } else {
-                HStack {
-                    collapseAllButton
-                    Spacer(minLength: 8)
-                    Text("执行过程").font(.headline).foregroundStyle(.primary).accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: 8)
-                    closeDetailsButton
-                }
-            }
-        }
-    }
-
-    private var collapseAllButton: some View {
-        Button("全部收起") { collapseVersion += 1; reasoningExpanded = false }
-            .frame(minHeight: 44).foregroundStyle(Color.accentColor)
-    }
-
-    private var closeDetailsButton: some View {
-        Button("完成") { showingDetails = false }
-            .frame(minHeight: 44).foregroundStyle(Color.accentColor).accessibilityLabel("关闭过程详情")
-    }
-
     private var detailButton: some View {
-        Button("查看完整过程") { detailDetent = .large; showingDetails = true }
-            .font(.caption).foregroundStyle(Color.accentColor).frame(minHeight: 44)
+        Button("查看完整过程") {
+            detailDetent = .large
+            showingDetails = true
+            MobileHaptics.selection()
+        }
+        .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor).frame(minHeight: 44)
     }
 
     private var collapseButton: some View {
         Button("收起过程") {
-            expanded = false
+            withAnimation(.snappy(duration: 0.2)) { expanded = false }
+            MobileHaptics.selection()
             onExpandedChange?(false)
         }
-            .font(.caption).foregroundStyle(Color.accentColor).frame(minHeight: 44)
+        .font(.caption.weight(.medium)).foregroundStyle(.secondary).frame(minHeight: 44)
     }
 
     private func previewOutput(_ activity: MobileChatActivity) -> String? {
@@ -3810,10 +5074,11 @@ private struct ProcessDisclosureView: View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: activity.cancelled ? "stop.circle" : activity.failed ? "exclamationmark.circle" :
                     activity.finished ? "checkmark.circle" : "circle.dotted")
+                .foregroundStyle(activity.failed ? Color.orange : (activity.finished ? Color.green.opacity(0.85) : Color.accentColor))
             Text(activity.detail).lineLimit(preview ? 2 : nil).textSelection(.enabled)
                 .accessibilityValue(activity.status)
         }
-        .font(.system(size: preview ? 12 : 14))
+        .font(preview ? .caption : .subheadline)
         .foregroundStyle(activity.failed ? Color.orange : Color(uiColor: .secondaryLabel))
     }
 }
@@ -3823,13 +5088,18 @@ private struct ProcessActivityDetail: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let activity: MobileChatActivity
     let liveJobs: [MobileToolOutput]
+    let attachmentPreview: MobileAttachmentPreviewSource
     let collapseVersion: Int
     @State private var expanded: Bool
     @State private var outputLimit = 12000
+    @State private var copiedOutput = false
 
-    init(activity: MobileChatActivity, liveJobs: [MobileToolOutput], collapseVersion: Int, initiallyExpanded: Bool) {
+    init(activity: MobileChatActivity, liveJobs: [MobileToolOutput],
+         attachmentPreview: MobileAttachmentPreviewSource = MobileAttachmentPreviewSource(),
+         collapseVersion: Int, initiallyExpanded: Bool) {
         self.activity = activity
         self.liveJobs = liveJobs
+        self.attachmentPreview = attachmentPreview
         self.collapseVersion = collapseVersion
         _expanded = State(initialValue: initiallyExpanded)
     }
@@ -3844,11 +5114,11 @@ private struct ProcessActivityDetail: View {
     private var activitySummary: some View {
         VStack(alignment: .leading, spacing: 4) {
             if dynamicTypeSize.isAccessibilitySize {
-                Text("\(activity.category) · \(activity.name)").font(.subheadline)
+                Text("\(activity.category) · \(activity.name)").font(.subheadline.weight(.medium))
                 statusLabel
             } else {
                 HStack {
-                    Text("\(activity.category) · \(activity.name)").font(.subheadline)
+                    Text("\(activity.category) · \(activity.name)").font(.subheadline.weight(.medium))
                     Spacer()
                     statusLabel
                 }
@@ -3860,42 +5130,83 @@ private struct ProcessActivityDetail: View {
     }
 
     private var statusLabel: some View {
-        Text(activityStatus).font(.caption).foregroundStyle(activity.failed ? Color.orange : Color.secondary)
+        Text(activityStatus)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(activity.failed ? Color.orange : (activity.finished ? Color.green : Color.accentColor))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background((activity.failed ? Color.orange : (activity.finished ? Color.green : Color.accentColor)).opacity(0.12), in: Capsule())
     }
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(liveJobs) { output in LiveToolOutputView(output: output) }
                 if !activity.invocation.isEmpty {
                     Text(activity.invocation == activity.parameters ? "调用参数" : "命令")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(activity.invocation).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Text(activity.invocation)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color(uiColor: .tertiarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     if activity.invocation != activity.parameters {
                         DisclosureGroup("全部调用参数") {
-                            Text(activity.parameters).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            Text(activity.parameters)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Color(uiColor: .tertiarySystemBackground),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
+                        .font(.caption)
                     }
                 }
                 if let output = activity.output {
                     HStack {
-                        Text("工具输出").font(.caption).foregroundStyle(.secondary)
+                        Text("工具输出").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         Spacer()
-                        Button("复制输出") { UIPasteboard.general.string = output }
-                            .font(.caption).frame(minHeight: 44)
+                        Button(copiedOutput ? "已复制" : "复制输出") {
+                            UIPasteboard.general.string = output
+                            MobileHaptics.impact(.light)
+                            copiedOutput = true
+                        }
+                        .font(.caption).frame(minHeight: 44)
+                        .foregroundStyle(copiedOutput ? Color.green : Color.accentColor)
+                    }
+                    .task(id: copiedOutput) {
+                        guard copiedOutput else { return }
+                        try? await Task.sleep(for: .milliseconds(1500))
+                        if !Task.isCancelled { copiedOutput = false }
                     }
                     Text(String(output.prefix(outputLimit)))
-                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color(uiColor: .tertiarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     if output.count > outputLimit {
                         Button("显示更多输出") { outputLimit += 12000 }.frame(minHeight: 44)
                     }
-                } else {
+                } else if activity.images.isEmpty {
                     Text(activity.finished ? "工具未返回文字输出" : liveJobs.isEmpty ? "此工具尚未提供实时输出，等待工具返回" : "最终结果将在工具返回后显示")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if !activity.images.isEmpty {
+                    Text("工具返回图片").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    MobileMessageAttachmentSummary(attachments: activity.images.map { .image($0) },
+                                                   preview: attachmentPreview)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
         } label: { activitySummary }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .tint(.accentColor)
         .onChange(of: collapseVersion) { _ in expanded = false }
     }
@@ -3933,7 +5244,8 @@ private struct GoalCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                MobileHaptics.selection()
             } label: {
                 header
                     .contentShape(Rectangle())
@@ -3944,6 +5256,12 @@ private struct GoalCardView: View {
             if expanded {
                 if let started = roundsStarted, let max = maxRounds, max > 0 {
                     progress(started: started, max: max)
+                }
+                if sending {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在执行操作…").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 actions
             }
@@ -3962,7 +5280,7 @@ private struct GoalCardView: View {
                 .background(tint.opacity(0.12), in: Circle())
             VStack(alignment: .leading, spacing: 2) {
                 Text("目标").font(.caption2).foregroundStyle(.secondary)
-                Text(objective).font(.subheadline.weight(.medium)).lineLimit(expanded ? 2 : 1)
+                Text(objective).font(.subheadline.weight(.medium)).lineLimit(expanded ? nil : 1)
             }
             Spacer(minLength: 8)
             Text(phaseLabel)
@@ -3984,9 +5302,6 @@ private struct GoalCardView: View {
                 .tint(tint)
             Text("\(started)/\(max) 轮")
                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-            if sending {
-                Text("正在执行操作…").font(.caption2).foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -4001,6 +5316,7 @@ private struct GoalCardView: View {
             Button("结束", role: .destructive, action: onEnd)
                 .buttonStyle(.borderless)
         }
+        .disabled(sending)
         .controlSize(.small)
         .font(.caption)
         .frame(minHeight: 44)
@@ -4030,6 +5346,22 @@ private struct GoalCardView: View {
         case "active": return "暂停"
         case "complete": return "重新开始"
         default: return "继续"
+        }
+    }
+}
+
+private extension View {
+    /// Accepts an inline composer suggestion on unmodified Tab when a hardware keyboard is attached (iOS 17+).
+    @ViewBuilder
+    func onTabAcceptSuggestion(_ enabled: Bool, action: @escaping () -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            onKeyPress(keys: [.tab]) { press in
+                guard enabled, press.modifiers.isEmpty else { return .ignored }
+                action()
+                return .handled
+            }
+        } else {
+            self
         }
     }
 }

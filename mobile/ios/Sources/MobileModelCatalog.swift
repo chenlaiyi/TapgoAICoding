@@ -38,8 +38,8 @@ struct MobileModel: Identifiable, Equatable {
 
 /// Reads the Host model catalog and decides whether a choice still needs a Host request.
 enum MobileModelCatalog {
-    /// Parses `session/modelCatalog` groups into flat provider routes.
-    /// - Parameter catalog: raw `session/modelCatalog` value.
+    /// Parses `models/catalog` groups into flat provider routes.
+    /// - Parameter catalog: raw `models/catalog` value.
     /// - Returns: every model the Host currently offers, in group order.
     static func models(from catalog: [String: Any]) -> [MobileModel] {
         (catalog["groups"] as? [[String: Any]] ?? []).flatMap { group -> [MobileModel] in
@@ -59,7 +59,7 @@ enum MobileModelCatalog {
     }
 
     /// Reads the route the Host uses for Sessions that have no selection yet.
-    /// - Parameter catalog: raw `session/modelCatalog` value.
+    /// - Parameter catalog: raw `models/catalog` value.
     /// - Returns: `provider/model`, or nil when the catalog omits the default.
     static func defaultRoute(from catalog: [String: Any]) -> String? {
         guard let fallback = catalog["default"] as? [String: Any],

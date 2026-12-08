@@ -170,6 +170,125 @@ final class MobileComposerSubmissionTests: XCTestCase {
         }
     }
 
+    func testContinueGenerationAndTypedHostErrorMapping() async throws {
+        var receivedArgs: [String: Any]?
+        ComposerURLProtocol.handler = { request in
+            XCTAssertEqual(request.url!.path, "/api/session/prompt")
+            receivedArgs = try Self.arguments(request)
+            return ["result": ["ok": true, "value": ["accepted": true]]]
+        }
+        try await transport.continueGeneration(sessionId: "s-cont", requestId: "req-cont")
+        let req = try XCTUnwrap(receivedArgs?["request"] as? [String: Any])
+        XCTAssertEqual(req["sessionId"] as? String, "s-cont")
+        XCTAssertEqual(req["requestId"] as? String, "req-cont")
+        XCTAssertEqual(req["mode"] as? String, "queue")
+        XCTAssertEqual((req["content"] as? [[String: Any]])?.count, 0)
+
+        ComposerURLProtocol.handler = { _ in
+            return ["result": ["ok": false, "error": [
+                "code": "session/attachment-invalid",
+                "message": "Model \"deepseek-chat\" does not support image input.",
+            ]]]
+        }
+        do {
+            try await transport.submit(text: "看图", attachments: [
+                MobileDraftAttachment(name: "a.jpg", data: Data([1, 2]), image: true),
+            ], mode: .message, sessionId: "s-cont", requestId: "req-img")
+            XCTFail("Expected typed host rejection")
+        } catch let failure as MobileComposerFailure {
+            XCTAssertTrue(failure.localizedDescription.contains("不支持图片输入"))
+        }
+    }
+
+    func testSubagentPromptInterruptModelAndSpeechReadAloudEndpoints() async throws {
+        var recorded: [(String, [String: Any])] = []
+        ComposerURLProtocol.handler = { request in
+            let path = request.url!.path
+            let args = try Self.arguments(request)
+            recorded.append((path, args))
+            switch path {
+            case "/api/subagents/prompt":
+                return ["result": ["ok": true, "value": ["messageId": "m-child"]]]
+            case "/api/subagents/interruptByUser":
+                return ["result": ["ok": true, "value": ["accepted": true]]]
+            case "/api/subagents/selectModelByUser":
+                return ["result": ["ok": true, "value": ["selected": true]]]
+            case "/api/speech/catalog":
+                return ["result": ["ok": true, "value": [
+                    "providers": [[
+                        "id": "deepseek-cloud",
+                        "name": "DeepSeek",
+                        "location": "cloud",
+                        "preparation": ["phase": "ready"],
+                    ]],
+                    "selection": ["mode": "auto", "providerId": "deepseek-cloud", "language": "zh"],
+                ]]]
+            case "/api/speech/transcribe":
+                return ["result": ["ok": true, "value": ["text": "你好世界", "audioSeconds": 1.0, "inferenceSeconds": 0.2]]]
+            case "/api/readAloud/plan":
+                return ["result": ["ok": true, "value": [
+                    "seq": 9,
+                    "segments": [["start": 0, "end": 10]],
+                    "dispatchBelowMs": 15_000,
+                    "sampleRate": 24_000,
+                    "voice": "stella",
+                ]]]
+            case "/api/readAloud/configure":
+                return ["result": ["ok": true, "value": NSNull()]]
+            case "/api/pluginManager/installBundle":
+                return ["result": ["ok": true, "value": ["application": "applied"]]]
+            default:
+                return ["result": ["ok": false, "error": ["code": "unknown"]]]
+            }
+        }
+
+        let continuable = MobileSubagentContext(
+            parentSessionId: "p-1", childSessionId: "c-1", mode: "continuable", displayName: "helper")
+        try await transport.submit(
+            text: "请看图",
+            attachments: [MobileDraftAttachment(name: "img.jpg", data: Data([1, 2, 3]), image: true)],
+            mode: .plan, // ignored for subagent
+            sessionId: "c-1",
+            requestId: "req-sub",
+            delivery: .steer,
+            subagent: continuable)
+        try await transport.interruptSubagent(childSessionId: "c-1")
+        try await transport.selectSubagentModel(
+            childSessionId: "c-1", provider: "deepseek-account", model: "deepseek-chat", effort: "medium")
+        let catalog = try await transport.fetchSpeechCatalog()
+        XCTAssertTrue(catalog.canRecordOnHost)
+        let wav = try XCTUnwrap(MobileWaveEncoder.encodePCM16([0, 100, -100, 0]))
+        let text = try await transport.transcribeSpeech(wavData: wav, providerId: "deepseek-cloud", language: "zh")
+        XCTAssertEqual(text, "你好世界")
+        let plan = try await transport.planReadAloud(sessionId: "p-1", messageId: "m-1")
+        XCTAssertEqual(plan.seq, 9)
+        try await transport.configureReadAloud(voice: "tide")
+        let installResult = try await transport.installBundle(spec: MobilePluginCatalog.imBundleName)
+        XCTAssertEqual(installResult["application"] as? String, "applied")
+
+        XCTAssertEqual(recorded.map(\.0), [
+            "/api/subagents/prompt",
+            "/api/subagents/interruptByUser",
+            "/api/subagents/selectModelByUser",
+            "/api/speech/catalog",
+            "/api/speech/transcribe",
+            "/api/readAloud/plan",
+            "/api/readAloud/configure",
+            "/api/pluginManager/installBundle",
+        ])
+
+        // Read-only subagent must refuse client-side before sending any wire request.
+        let oneShot = MobileSubagentContext(
+            parentSessionId: "p-1", childSessionId: "c-2", mode: "one-shot", displayName: "once")
+        do {
+            try await transport.submit(text: "hello", attachments: [], mode: .message,
+                                       sessionId: "c-2", requestId: "req-ro", subagent: oneShot)
+            XCTFail("Read-only subagent must refuse submission")
+        } catch let failure as MobileComposerFailure {
+            XCTAssertTrue(failure.localizedDescription.contains("仅支持查看"))
+        }
+    }
+
     private static func bodyData(_ request: URLRequest) throws -> Data {
         let data: Data
         if let body = request.httpBody { data = body }

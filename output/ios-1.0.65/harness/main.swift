@@ -22,21 +22,17 @@ let cases: [(String, () -> (XCTestCase, () throws -> Void))] = [
         let t = MobileModelCatalogTests()
         return (t, { t.testEffortNameRequiresADeclaredLevel() })
     }),
-    ("submission/unchanged", {
+    ("submission/can-retry", {
         let t = MobilePendingSubmissionTests()
-        return (t, { t.testUnchangedDraftMatchesForRequestIdReuse() })
+        return (t, { t.testCanRetryOrdinaryPromptAfterDispatch() })
     }),
-    ("submission/edited", {
+    ("submission/plan-goal-retry", {
         let t = MobilePendingSubmissionTests()
-        return (t, { t.testEditedDraftDoesNotMatch() })
+        return (t, { t.testPlanAndGoalCanRetryOnlyBeforeDispatch() })
     }),
-    ("submission/attachments", {
+    ("submission/prep-vs-unknown", {
         let t = MobilePendingSubmissionTests()
-        return (t, { t.testChangedAttachmentsDoNotMatch() })
-    }),
-    ("submission/explicit-id", {
-        let t = MobilePendingSubmissionTests()
-        return (t, { t.testExplicitRequestIdSurvives() })
+        return (t, { t.testPreparationFailureIsDistinctFromUnknownDelivery() })
     }),
     ("preference/round-trip", {
         let t = MobileModelPreferenceTests()
@@ -226,10 +222,6 @@ let cases: [(String, () -> (XCTestCase, () throws -> Void))] = [
         let t = MobileNextPromptsTests()
         return (t, { t.testPicksOneActionableNonQuestionPrompt() })
     }),
-    ("draft/clear-all", {
-        let t = MobileDraftStoreTests()
-        return (t, { t.testClearAllRemovesOnlyDraftKeys() })
-    }),
     ("next-prompts/echo", {
         let t = MobileNextPromptsTests()
         return (t, { t.testEchoedUserMessageIsNotPrefilled() })
@@ -241,6 +233,10 @@ let cases: [(String, () -> (XCTestCase, () throws -> Void))] = [
     ("next-prompts/turn", {
         let t = MobileNextPromptsTests()
         return (t, { t.testRecommendationsFollowTheirTurnAndNeverReplaceDraftText() })
+    }),
+    ("next-prompts/inline", {
+        let t = MobileNextPromptsTests()
+        return (t, { t.testInlineSuggestionPrefersActionableAndSkipsEchoes() })
     }),
     ("composer/pending", {
         let t = MobileComposerStateTests()
@@ -368,23 +364,23 @@ let cases: [(String, () -> (XCTestCase, () throws -> Void))] = [
     }),
     ("draft/round-trip", {
         let t = MobileDraftStoreTests()
-        return (t, { t.testRoundTripsTextAndModePerConversation() })
+        return (t, { try t.testRoundTripsFullTextModeAndAttachments() })
     }),
-    ("draft/truncates", {
+    ("draft/legacy-migrate", {
         let t = MobileDraftStoreTests()
-        return (t, { t.testLongDraftsAreTruncated() })
-    }),
-    ("draft/clears-empty", {
-        let t = MobileDraftStoreTests()
-        return (t, { t.testEmptyMessageDraftClearsTheKey() })
+        return (t, { try t.testLegacyDraftSurvivesAndMigrates() })
     }),
     ("draft/isolated", {
         let t = MobileDraftStoreTests()
-        return (t, { t.testComputersSessionsAndNewConversationsDoNotShareDrafts() })
+        return (t, { try t.testComputersSessionsAndNewConversationsDoNotShareDrafts() })
     }),
-    ("draft/mode-only", {
+    ("draft/pending-retry", {
         let t = MobileDraftStoreTests()
-        return (t, { t.testModeWithoutTextSurvivesAndClearingRemovesIt() })
+        return (t, { try t.testPendingOriginalSurvivesWithEditedDraftAndCreatedSession() })
+    }),
+    ("draft/known-delivery", {
+        let t = MobileDraftStoreTests()
+        return (t, { try t.testKnownDeliveryClearsTheSubmittedDraftAndLeavesOtherDrafts() })
     }),
     ("activity/live-line", {
         let t = MobileChatActivityTests()
@@ -458,6 +454,182 @@ let cases: [(String, () -> (XCTestCase, () throws -> Void))] = [
         let t = MobileSilenceLabelTests()
         return (t, { t.testNegativeInputClampsToZero() })
     }),
+    ("preferences/migrate", {
+        let t = MobilePreferencesTests()
+        return (t, { t.testMigratesLegacyFollowUpFalseToSteerAndRemovesDeadKeys() })
+    }),
+    ("preferences/keep-explicit", {
+        let t = MobilePreferencesTests()
+        return (t, { t.testMigrationDoesNotOverwriteExplicitNewerDeliveryPreference() })
+    }),
+    ("preferences/should-steer", {
+        let t = MobilePreferencesTests()
+        return (t, { t.testShouldSteerRequiresBothRunningTurnAndSteerPreference() })
+    }),
+    ("context/decode", {
+        let t = MobileContextUsageTests()
+        return (t, { t.testDecodesRemainingTokensPercentAndLowWarning() })
+    }),
+    ("context/clamps", {
+        let t = MobileContextUsageTests()
+        return (t, { t.testClampsOverflowAndRejectsMalformedPayloads() })
+    }),
+    ("context/compact", {
+        let t = MobileContextUsageTests()
+        return (t, { t.testFormatsCompactTokenCountsAcrossScales() })
+    }),
+    ("relative-time/formats", {
+        let t = MobileRelativeTimeTests()
+        return (t, { t.testFormatsRecentMinutesHoursYesterdayAndDates() })
+    }),
+    ("relative-time/invalid", {
+        let t = MobileRelativeTimeTests()
+        return (t, { t.testRejectsZeroNegativeAndNonFiniteTimestamps() })
+    }),
+    ("normalizer/downsample", {
+        let t = MobileImageNormalizerTests()
+        return (t, { try t.testDownsamplesOversizedImageAndNormalizesFilenameToJPEG() })
+    }),
+    ("normalizer/limits", {
+        let t = MobileImageNormalizerTests()
+        return (t, { try t.testRejectsUnreadableBytesAndEnforcesCountAndTotalByteLimits() })
+    }),
+    ("normalizer/names", {
+        let t = MobileImageNormalizerTests()
+        return (t, { t.testJpegNameHandlesEmptyExistingAndOtherExtensions() })
+    }),
+    ("composer/continuation", {
+        let t = MobileComposerStateTests()
+        return (t, { t.testContinuationEndingRestoresUpdatesAndClears() })
+    }),
+    ("activity/images", {
+        let t = MobileChatActivityTests()
+        return (t, { t.testToolResultRetainsReturnedImageReferences() })
+    }),
+    ("resume/foreground", {
+        let t = MobileResumePolicyTests()
+        return (t, { t.testForegroundWithoutBackgroundKeepsTheSocket(); t.testBriefInterruptionKeepsTheSocket(); t.testLongerBackgroundReplacesTheSocket() })
+    }),
+    ("resume/composer-refresh", {
+        let t = MobileResumePolicyTests()
+        return (t, { t.testVisibleRefreshAlwaysReadsComposerSettings(); t.testQuietPollReadsMissingCatalogImmediately(); t.testQuietPollThrottlesComposerSettings() })
+    }),
+    ("balance/precision", {
+        let t = MobileBalanceTests()
+        return (t, { t.testCredentialSelectionAndCurrencyPrecision() })
+    }),
+    ("stream/chunks", {
+        let t = MobileAssistantStreamTests()
+        return (t, { t.testDenseChunksKeepUnicodeAndSeparateTextBlocks() })
+    }),
+    ("stream/reconnect", {
+        let t = MobileAssistantStreamTests()
+        return (t, { t.testReconnectRestoresCompactPrefixAndRejectsGapsWithoutCorruptingIt() })
+    }),
+    ("stream/settlement", {
+        let t = MobileAssistantStreamTests()
+        return (t, { t.testSettlementMatchesOnlyItsOwnStepAndAppend() })
+    }),
+    ("tool-output/offsets", {
+        let t = MobileToolOutputTests()
+        return (t, { t.testOffsetsResumeWithoutDuplicateUnicodeOrPartialLines() })
+    }),
+    ("tool-output/retention", {
+        let t = MobileToolOutputTests()
+        return (t, { t.testRetentionAndServerGapsAreVisibleWithoutCorruptingUnicode() })
+    }),
+    ("tool-output/malformed", {
+        let t = MobileToolOutputTests()
+        return (t, { t.testMalformedOrForeignFramesDoNotReplaceTrustedOutput() })
+    }),
+    ("tool-output/undrained", {
+        let t = MobileToolOutputTests()
+        return (t, { t.testTerminalStatusReportsAnUndrainedTailAsPartial() })
+    }),
+    ("diff-lines/numbers", {
+        let t = MobileDiffLinesTests()
+        return (t, { t.testAssignsOldAndNewLineNumbersAcrossMixedChanges() })
+    }),
+    ("diff-lines/gutter", {
+        let t = MobileDiffLinesTests()
+        return (t, { t.testFormatsGutterCellsAndWidths() })
+    }),
+    ("transcript-search/match", {
+        let t = MobileTranscriptSearchTests()
+        return (t, { t.testMatchesCaseInsensitivelyAndIgnoresBlankQuery() })
+    }),
+    ("transcript-search/step", {
+        let t = MobileTranscriptSearchTests()
+        return (t, { t.testStepsWithWrapAroundAndFormatsCounter() })
+    }),
+    ("browser/breadcrumbs-symbols", {
+        let t = MobileFileBrowserTests()
+        return (t, { t.testBuildsBreadcrumbsAndSemanticSymbols() })
+    }),
+    ("saved/legacy-connected-state", {
+        let t = SavedComputerTests()
+        return (t, { try t.testLegacyStateConnectsOnlyActiveComputerAndHidesSingleShortcutBar() })
+    }),
+    ("saved/connected-shortcuts", {
+        let t = SavedComputerTests()
+        return (t, { t.testConnectedComputersDriveShortcutBarAndToggles() })
+    }),
+    ("syntax/swift-tokens", {
+        let t = MobileSyntaxTokenizerTests()
+        return (t, { t.testTokenizesSwiftKeywordsTypesStringsNumbersAndComments() })
+    }),
+    ("syntax/language-comments", {
+        let t = MobileSyntaxTokenizerTests()
+        return (t, { t.testRespectsLanguageSpecificComments() })
+    }),
+    ("syntax/empty", {
+        let t = MobileSyntaxTokenizerTests()
+        return (t, { t.testEmptyInputProducesNoTokens() })
+    }),
+    ("preferences/voice-engine", {
+        let t = MobilePreferencesTests()
+        return (t, { t.testVoiceEngineDefaultsToAutoAndParsesStoredValues() })
+    }),
+    ("speech/catalog-routes", {
+        let t = MobileSpeechCatalogTests()
+        return (t, { try t.testParsesCatalogAndResolvesAutoHostAndOnDeviceRoutes() })
+    }),
+    ("speech/wave-encoder", {
+        let t = MobileSpeechCatalogTests()
+        return (t, { try t.testWaveEncoderProducesCanonical16kHzMonoPCM16AndRespectsCaps() })
+    }),
+    ("speech/failure-codes", {
+        let t = MobileSpeechCatalogTests()
+        return (t, { t.testMapsSpeechFailureCodesToActionableChinese() })
+    }),
+    ("read-aloud/status-and-plan", {
+        let t = MobileReadAloudCoreTests()
+        return (t, { try t.testParsesStatusVoicesAndReadingPlanWithSegmentRequests() })
+    }),
+    ("read-aloud/failures", {
+        let t = MobileReadAloudCoreTests()
+        return (t, { t.testClassifiesTransientResumableAndPermanentFailures() })
+    }),
+    ("read-aloud/pcm-math", {
+        let t = MobileReadAloudCoreTests()
+        return (t, { t.testPCMFrameMathComputesDurationPacingAndDecodesLittleEndianInt16() })
+    }),
+    ("subagent-context/modes", {
+        let t = MobileSubagentContextTests()
+        return (t, { try t.testBuildsContinuableAndReadOnlyContextsAndRejectsExternalRuns() })
+    }),
+    ("subagent-context/wire", {
+        let t = MobileSubagentContextTests()
+        return (t, { try t.testBuildsSubagentPromptInterruptAndModelSelectionWireArguments() })
+    }),
+    ("plugins/alpha3-catalog", {
+        let t = MobilePluginCatalogTests()
+        return (t, { t.testLocalizesAlpha3VoiceReadAloudImAndConnectorBundles() })
+    }),
+    ("plugins/im-install-offer", {
+        let t = MobilePluginCatalogTests()
+        return (t, { t.testOffersImInstallOnlyWhenImBundleIsAbsent() })
+    }),
 ]
 
 for (name, make) in cases {
@@ -465,11 +637,71 @@ for (name, make) in cases {
     let checksBefore = harnessChecks
     let failuresBefore = harnessFailures
     test.setUp()
+    do { try test.setUpWithError() } catch { XCTFail("setUpWithError threw \(error)") }
     do { try run() } catch { XCTFail("threw \(error)") }
+    do { try test.tearDownWithError() } catch { XCTFail("tearDownWithError threw \(error)") }
     test.tearDown()
     let ran = harnessChecks - checksBefore
     let failed = harnessFailures - failuresBefore
     print("\(failed == 0 ? "ok  " : "FAIL") \(name) (\(ran) checks)")
+}
+
+var asyncFinished = false
+Task { @MainActor in
+    let asyncCases: [(String, () async throws -> Void)] = [
+        ("balance/api-fallback", {
+            let t = MobileBalanceTests()
+            await t.testApiReadsContinueWhenAccountIsUnavailable()
+        }),
+        ("submission/file-and-photo", {
+            let t = MobileComposerSubmissionTests()
+            try await t.setUp()
+            try await t.testFileReceiptAndPhotoReachThePromptInSelectionOrder()
+            try await t.tearDown()
+        }),
+        ("submission/plan-and-goal", {
+            let t = MobileComposerSubmissionTests()
+            try await t.setUp()
+            try await t.testPlanAndGoalUseCommandsWithAttachments()
+            try await t.tearDown()
+        }),
+        ("submission/rejected-command", {
+            let t = MobileComposerSubmissionTests()
+            try await t.setUp()
+            try await t.testRejectedCommandAndUploadDoNotFallThroughToPrompt()
+            try await t.tearDown()
+        }),
+        ("submission/control-text", {
+            let t = MobileComposerSubmissionTests()
+            try await t.setUp()
+            try await t.testModeSelectionCannotExecuteControlTextAsAnObjective()
+            try await t.tearDown()
+        }),
+        ("submission/continuation-and-errors", {
+            let t = MobileComposerSubmissionTests()
+            try await t.setUp()
+            try await t.testContinueGenerationAndTypedHostErrorMapping()
+            try await t.tearDown()
+        }),
+        ("submission/subagent-speech-readaloud-plugins", {
+            let t = MobileComposerSubmissionTests()
+            try await t.setUp()
+            try await t.testSubagentPromptInterruptModelAndSpeechReadAloudEndpoints()
+            try await t.tearDown()
+        }),
+    ]
+    for (name, run) in asyncCases {
+        let checksBefore = harnessChecks
+        let failuresBefore = harnessFailures
+        do { try await run() } catch { XCTFail("threw \(error)") }
+        let ran = harnessChecks - checksBefore
+        let failed = harnessFailures - failuresBefore
+        print("\(failed == 0 ? "ok  " : "FAIL") \(name) (\(ran) checks)")
+    }
+    asyncFinished = true
+}
+while !asyncFinished {
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
 }
 
 print("checks=\(harnessChecks) failures=\(harnessFailures)")

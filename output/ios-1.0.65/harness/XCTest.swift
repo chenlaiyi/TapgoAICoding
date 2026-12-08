@@ -1,4 +1,4 @@
-import Foundation
+@_exported import Foundation
 
 public var harnessFailures = 0
 public var harnessChecks = 0
@@ -66,7 +66,21 @@ public func XCTFail(_ message: String = "",
 open class XCTestCase {
     public init() {}
     open func setUp() {}
+    open func setUpWithError() throws {}
     open func tearDown() {}
+    open func tearDownWithError() throws {}
+    open func setUp() async throws {}
+    open func tearDown() async throws {}
+}
+
+public func XCTAssertLessThan<T: Comparable>(_ a: T, _ b: T, _ message: String = "",
+                                             file: String = #file, line: Int = #line) {
+    harnessRecord(a < b, "\(message) expected \(a) < \(b)", file: file, line: line)
+}
+
+public func XCTAssertLessThanOrEqual<T: Comparable>(_ a: T, _ b: T, _ message: String = "",
+                                                    file: String = #file, line: Int = #line) {
+    harnessRecord(a <= b, "\(message) expected \(a) <= \(b)", file: file, line: line)
 }
 
 public func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T,

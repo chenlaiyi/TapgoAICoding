@@ -17,6 +17,7 @@ final class MobileInteractionCenter: ObservableObject {
 
     @Published var approvals: [PendingApproval] = []
     @Published var questions: [PendingQuestion] = []
+    @Published var submittingID: String?
     @Published var error: String?
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
@@ -31,11 +32,24 @@ final class MobileInteractionCenter: ObservableObject {
     private var fixture = false
     #endif
 
+    /// Total pending confirmations waiting across all sessions on the connected computer.
+    var totalPendingCount: Int { approvals.count + questions.count }
+
     /// Whether this Session has a pending approval or question the person must answer.
     /// - Parameter sessionId: Session shown in the conversation.
     /// - Returns: true while the Host waits for that decision.
     func isAwaitingDecision(sessionId: String) -> Bool {
         approvals.contains { $0.agentId == sessionId } || questions.contains { $0.agentId == sessionId }
+    }
+
+    /// Replaces a potentially suspended confirmation socket after returning from background.
+    /// - Parameter computer: currently active paired computer.
+    func reconnectIfNeeded(computer: SavedComputer?) async {
+        #if DEBUG
+        if fixture { return }
+        #endif
+        guard let computer else { return }
+        await connect(computer: computer, reconnect: true)
     }
 
     func connect(computer: SavedComputer?, reconnect: Bool = false) async {
@@ -93,7 +107,7 @@ final class MobileInteractionCenter: ObservableObject {
             pairingRequest.timeoutInterval = 8
             let (_, response) = try await session.data(for: pairingRequest)
             if (response as? HTTPURLResponse)?.statusCode == 401 {
-                error = "配对已过期，请从这台 Mac 重新扫码连接"
+                error = "配对已过期，请从电脑重新扫码连接"
                 session.invalidateAndCancel()
                 self.session = nil
                 return
@@ -166,6 +180,7 @@ final class MobileInteractionCenter: ObservableObject {
                 approvals.append(PendingApproval(id: id, agentId: agentId,
                     prompt: RemoteApproval(id: id, toolName: toolName,
                                            reason: localized ?? request["reason"] as? String)))
+                MobileHaptics.notify(.warning)
                 let label = computer.name
                 Task {
                     await MobileNotifications.shared.post(
@@ -175,13 +190,13 @@ final class MobileInteractionCenter: ObservableObject {
                             computerID: computer.id, sessionID: agentId, requestID: id),
                         timeSensitive: true)
                 }
-
             } else if event == "user-questions/request" {
                 let items = (request["questions"] as? [[String: Any]] ?? [])
                     .compactMap(RemoteQuestionItem.init(wire:))
                 guard !items.isEmpty, !questions.contains(where: { $0.id == id }) else { return }
                 questions.append(PendingQuestion(id: id, agentId: agentId,
                     prompt: RemoteQuestion(id: id, items: items)))
+                MobileHaptics.notify(.warning)
                 let label = computer.name
                 Task {
                     await MobileNotifications.shared.post(
@@ -197,25 +212,37 @@ final class MobileInteractionCenter: ObservableObject {
     }
 
     func answer(_ pending: PendingApproval, allowed: Bool) async {
+        guard submittingID == nil else { return }
+        submittingID = pending.id
+        defer { if submittingID == pending.id { submittingID = nil } }
         let outcome: [String: Any] = ["kind": "result", "value": allowed ? "allowed-once" : "rejected"]
         if await send(id: pending.id, outcome: outcome) {
+            MobileHaptics.impact(.light)
             approvals.removeAll { $0.id == pending.id }
         }
     }
 
     func answer(_ pending: PendingQuestion, answers: [RemoteQuestionAnswer]) async {
+        guard submittingID == nil else { return }
+        submittingID = pending.id
+        defer { if submittingID == pending.id { submittingID = nil } }
         let encoded: [[String: Any]] = answers.map { answer in
             var item: [String: Any] = ["id": answer.id, "selected": answer.selected]
             if let custom = answer.custom { item["custom"] = custom }
             return item
         }
         if await send(id: pending.id, outcome: ["kind": "result", "value": ["answers": encoded]]) {
+            MobileHaptics.impact(.light)
             questions.removeAll { $0.id == pending.id }
         }
     }
 
     func delegate(_ id: String) async {
+        guard submittingID == nil else { return }
+        submittingID = id
+        defer { if submittingID == id { submittingID = nil } }
         if await send(id: id, outcome: ["kind": "next"]) {
+            MobileHaptics.selection()
             approvals.removeAll { $0.id == id }
             questions.removeAll { $0.id == id }
         }
@@ -288,6 +315,7 @@ final class MobileInteractionCenter: ObservableObject {
         origin = nil
         approvals = []
         questions = []
+        submittingID = nil
         error = nil
         #if DEBUG
         fixture = false
@@ -295,12 +323,14 @@ final class MobileInteractionCenter: ObservableObject {
     }
 }
 
-/// Displays pending confirmations above every native mobile route.
+/// Displays pending confirmations above every native mobile route, with drag-to-minimize so the user can inspect the chat behind it.
 struct MobileInteractionOverlay: View {
     @ObservedObject var center: MobileInteractionCenter
     let computer: SavedComputer?
-
     var notificationDestination: MobileNotificationDestination? = nil
+    @State private var minimized = false
+    @State private var dragOffset: CGFloat = 0
+    @State private var activeAction: String?
 
     private var preferredRequest: MobileNotificationDestination? {
         guard notificationDestination?.computerID == computer?.id else { return nil }
@@ -326,43 +356,248 @@ struct MobileInteractionOverlay: View {
         return preferredQuestion ?? center.questions.first
     }
 
+    private var activeRequestID: String? {
+        visibleApproval?.id ?? visibleQuestion?.id
+    }
+
     var body: some View {
-        if let approval = visibleApproval {
-            prompt {
-                Text("来自 \(computer?.name ?? "Mac") 的开发确认")
-                    .font(.caption).foregroundStyle(.secondary)
-                ApprovalPromptCard(approval: approval.prompt,
-                    onAllow: { Task { await center.answer(approval, allowed: true) } },
-                    onReject: { Task { await center.answer(approval, allowed: false) } },
-                    onDelegate: { Task { await center.delegate(approval.id) } })
+        ZStack(alignment: .bottom) {
+            if let approval = visibleApproval {
+                if minimized {
+                    minimizedPill(
+                        title: "需要你的确认",
+                        subtitle: approval.prompt.toolName,
+                        symbol: "hand.raised.fill"
+                    )
+                } else {
+                    prompt(header: "来自 \(computer?.name ?? "电脑") 的开发确认") {
+                        ApprovalPromptCard(
+                            approval: approval.prompt,
+                            submitting: center.submittingID == approval.id,
+                            activeAction: center.submittingID == approval.id ? activeAction : nil,
+                            onAllow: {
+                                activeAction = "allow"
+                                Task { await center.answer(approval, allowed: true) }
+                            },
+                            onReject: {
+                                activeAction = "reject"
+                                Task { await center.answer(approval, allowed: false) }
+                            },
+                            onDelegate: {
+                                activeAction = "delegate"
+                                Task { await center.delegate(approval.id) }
+                            }
+                        )
+                        .id(approval.id)
+                    }
+                }
+            } else if let question = visibleQuestion {
+                if minimized {
+                    minimizedPill(
+                        title: question.prompt.items.contains(where: { $0.approveLabel != nil }) ? "计划待审" : "需要你的回答",
+                        subtitle: question.prompt.items.first?.question ?? "",
+                        symbol: "questionmark.bubble.fill"
+                    )
+                } else {
+                    prompt(header: "来自 \(computer?.name ?? "电脑") 的问题") {
+                        QuestionPromptCard(
+                            question: question.prompt,
+                            submitting: center.submittingID == question.id,
+                            activeAction: center.submittingID == question.id ? activeAction : nil,
+                            onSubmit: { answers in
+                                activeAction = "submit"
+                                Task { await center.answer(question, answers: answers) }
+                            },
+                            onDelegate: {
+                                activeAction = "delegate"
+                                Task { await center.delegate(question.id) }
+                            }
+                        )
+                        .id(question.id)
+                    }
+                }
             }
-        } else if let question = visibleQuestion {
-            prompt {
-                Text("来自 \(computer?.name ?? "Mac") 的问题")
-                    .font(.caption).foregroundStyle(.secondary)
-                QuestionPromptCard(question: question.prompt,
-                    onSubmit: { answers in Task { await center.answer(question, answers: answers) } },
-                    onDelegate: { Task { await center.delegate(question.id) } })
-            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.88), value: activeRequestID)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: minimized)
+        .onChange(of: activeRequestID) { _ in
+            minimized = false
+            dragOffset = 0
+            activeAction = nil
+        }
+        .onChange(of: notificationDestination) { _ in
+            minimized = false
+            dragOffset = 0
+        }
+        .onChange(of: center.error) { error in
+            if error != nil { MobileHaptics.notify(.error) }
         }
     }
 
-    private func prompt<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        ZStack {
-            Color.black.opacity(0.45).ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    content()
-                    if let error = center.error {
-                        Text(error).font(.caption).foregroundStyle(.orange)
+    private func minimizedPill(title: String, subtitle: String, symbol: String) -> some View {
+        Button {
+            MobileHaptics.selection()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                minimized = false
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .frame(width: 30, height: 30)
+                    .background(Color.orange.opacity(0.16), in: Circle())
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if center.totalPendingCount > 1 {
+                            Text("1/\(center.totalPendingCount)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-                .padding(16)
-                .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 24))
-                .padding(.horizontal, 16)
+                Spacer(minLength: 4)
+                Label("展开", systemImage: "chevron.up")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
             }
-            .frame(maxHeight: 520)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .mobileGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
         }
+        .buttonStyle(MobilePressedButtonStyle())
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .accessibilityLabel("展开待确认卡片：\(title)")
+        .accessibilityIdentifier("mobileInteractionMinimizedPill")
+    }
+
+    private func prompt<Content: View>(header: String, @ViewBuilder content: @escaping () -> Content) -> some View {
+        GeometryReader { geometry in
+            let maxCardHeight = max(260, min(geometry.size.height - 28, 580))
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        MobileHaptics.selection()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            minimized = true
+                        }
+                    }
+                    .accessibilityLabel("收起确认卡片查看对话")
+                    .accessibilityAddTraits(.isButton)
+                VStack(spacing: 0) {
+                    VStack(spacing: 6) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.4))
+                            .frame(width: 38, height: 4)
+                            .padding(.top, 10)
+                        HStack(spacing: 8) {
+                            Text(header)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if center.totalPendingCount > 1 {
+                                Text("待确认 1/\(center.totalPendingCount)")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                            }
+                            Button {
+                                MobileHaptics.selection()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    minimized = true
+                                }
+                            } label: {
+                                Label("查看对话", systemImage: "chevron.down")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("收起确认卡片查看对话")
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 6)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 8)
+                            .onChanged { value in
+                                dragOffset = max(0, value.translation.height)
+                            }
+                            .onEnded { value in
+                                if value.translation.height > 72 || value.predictedEndTranslation.height > 140 {
+                                    MobileHaptics.selection()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        minimized = true
+                                        dragOffset = 0
+                                    }
+                                } else {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                        dragOffset = 0
+                                    }
+                                }
+                            }
+                    )
+                    if let error = center.error {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 6)
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            content()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 4)
+                        .padding(.bottom, 20)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(maxHeight: maxCardHeight)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.24), radius: 22, y: 8)
+                .offset(y: dragOffset)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .accessibilityAddTraits(.isModal)
         .accessibilityIdentifier("mobileInteractionOverlay")
     }
 }
@@ -445,48 +680,94 @@ private struct InteractionCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: symbol)
-                .font(.system(size: 14, weight: .semibold))
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .frame(width: 30, height: 30)
+                    .background(Color.orange.opacity(0.14), in: Circle())
+                Text(title)
+                    .font(.headline)
+            }
             content
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.35)))
     }
 }
 
 /// Approval prompt: one tool operation waits for a decision only this phone can give.
 struct ApprovalPromptCard: View {
     let approval: RemoteApproval
+    var submitting = false
+    var activeAction: String? = nil
     let onAllow: () -> Void
     let onReject: () -> Void
     let onDelegate: () -> Void
 
     var body: some View {
         InteractionCard(title: "需要你的确认", symbol: "hand.raised.fill") {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(approval.toolName).font(.system(size: 15, weight: .medium))
+            VStack(alignment: .leading, spacing: 8) {
+                Text(approval.toolName)
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 if let reason = approval.reason, !reason.isEmpty {
-                    Text(reason).font(.system(size: 13)).foregroundStyle(.secondary)
+                    Text(reason)
+                        .font(.subheadline)
+                        .lineSpacing(3)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             HStack(spacing: 10) {
-                Button(action: onReject) {
-                    Text("拒绝").frame(maxWidth: .infinity)
+                Button {
+                    MobileHaptics.impact(.light)
+                    onReject()
+                } label: {
+                    if submitting && activeAction == "reject" {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 36)
+                    } else {
+                        Text("拒绝").frame(maxWidth: .infinity, minHeight: 36)
+                    }
                 }
                 .buttonStyle(.bordered)
                 .tint(.red)
-                Button(action: onAllow) {
-                    Text("允许一次").frame(maxWidth: .infinity)
+                .disabled(submitting)
+                Button {
+                    MobileHaptics.impact(.medium)
+                    onAllow()
+                } label: {
+                    if submitting && (activeAction == nil || activeAction == "allow") {
+                        ProgressView().tint(.white).frame(maxWidth: .infinity, minHeight: 36)
+                    } else {
+                        Text("允许一次").frame(maxWidth: .infinity, minHeight: 36)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(submitting)
             }
-            .font(.system(size: 15, weight: .medium))
-            Button("改在电脑上确认", action: onDelegate)
-                .font(.system(size: 12))
+            .font(.subheadline.weight(.semibold))
+            Button {
+                MobileHaptics.selection()
+                onDelegate()
+            } label: {
+                HStack(spacing: 6) {
+                    if submitting && activeAction == "delegate" {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Label("改在电脑上确认", systemImage: "desktopcomputer")
+                }
+                .font(.footnote)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MobilePressedButtonStyle())
+            .disabled(submitting)
         }
     }
 }
@@ -494,6 +775,8 @@ struct ApprovalPromptCard: View {
 /// Question prompt: `ask_user_question` and plan review wait for this phone's answer.
 struct QuestionPromptCard: View {
     let question: RemoteQuestion
+    var submitting = false
+    var activeAction: String? = nil
     let onSubmit: ([RemoteQuestionAnswer]) -> Void
     let onDelegate: () -> Void
     @State private var drafts: [String: QuestionDraft] = [:]
@@ -508,28 +791,53 @@ struct QuestionPromptCard: View {
 
     var body: some View {
         InteractionCard(title: title, symbol: "questionmark.bubble.fill") {
-            ForEach(question.items) { item in
-                QuestionItemView(item: item, draft: drafts[item.id] ?? QuestionDraft()) { draft in
+            ForEach(Array(question.items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 { Divider().padding(.vertical, 4) }
+                QuestionItemView(
+                    item: item,
+                    indexLabel: question.items.count > 1 ? "第 \(index + 1)/\(question.items.count) 题" : nil,
+                    draft: drafts[item.id] ?? QuestionDraft()
+                ) { draft in
                     drafts[item.id] = draft
                 }
             }
             if !completed {
-                Text("请回答每一题，或选择跳过")
-                    .font(.system(size: 12))
+                let remaining = question.items.filter { drafts[$0.id]?.completed != true }.count
+                Text(question.items.count > 1 ? "还有 \(remaining) 题未回答，请填写或选择跳过" : "请回答此题，或选择跳过")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Button {
+                MobileHaptics.impact(.medium)
                 onSubmit(answers())
             } label: {
-                Text("提交回答").frame(maxWidth: .infinity)
+                if submitting && (activeAction == nil || activeAction == "submit") {
+                    ProgressView().tint(.white).frame(maxWidth: .infinity, minHeight: 36)
+                } else {
+                    Text("提交回答").frame(maxWidth: .infinity, minHeight: 36)
+                }
             }
             .buttonStyle(.borderedProminent)
-            .font(.system(size: 15, weight: .medium))
-            .disabled(!completed)
+            .font(.subheadline.weight(.semibold))
+            .disabled(!completed || submitting)
             .accessibilityIdentifier("questionSubmit")
-            Button("改在电脑上确认", action: onDelegate)
-                .font(.system(size: 12))
+            Button {
+                MobileHaptics.selection()
+                onDelegate()
+            } label: {
+                HStack(spacing: 6) {
+                    if submitting && activeAction == "delegate" {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Label("改在电脑上确认", systemImage: "desktopcomputer")
+                }
+                .font(.footnote)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MobilePressedButtonStyle())
+            .disabled(submitting)
         }
     }
 
@@ -547,59 +855,117 @@ struct QuestionPromptCard: View {
     }
 }
 
-/// One question with its options, "other" answer, and skip.
+/// One question with its options, "other" answer, and non-destructive skip.
 private struct QuestionItemView: View {
     let item: RemoteQuestionItem
+    let indexLabel: String?
     let draft: QuestionDraft
     let onChange: (QuestionDraft) -> Void
+    @State private var planExpanded = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let header = item.header, !header.isEmpty {
-                Text(header)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 9) {
+            if indexLabel != nil || (item.header?.isEmpty == false) || item.multiSelect {
+                HStack(spacing: 6) {
+                    if let indexLabel {
+                        Text(indexLabel)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    if let header = item.header, !header.isEmpty {
+                        Text(header)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if item.multiSelect {
+                        Text("可多选")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    }
+                }
             }
-            Text(item.question).font(.system(size: 15, weight: .medium))
+            Text(item.question)
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
             if let detail = item.detail, !detail.isEmpty { detailView(detail) }
-            ForEach(item.options, id: \.self) { option in
-                optionRow(option)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
+                    optionRow(option)
+                }
+                TextField(item.options.isEmpty ? "输入你的回答" : "其他答案", text: customBinding, axis: .vertical)
+                    .font(.subheadline)
+                    .lineLimit(1...4)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(draft.custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? Color.primary.opacity(0.14) : Color.accentColor.opacity(0.55), lineWidth: 1)
+                    )
+                    .accessibilityIdentifier("questionCustomAnswer")
             }
-            TextField("其他答案", text: customBinding, axis: .vertical)
-                .font(.system(size: 14))
-                .lineLimit(1...4)
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 10))
-                .accessibilityIdentifier("questionCustomAnswer")
+            .opacity(draft.skipped ? 0.45 : 1)
             Button {
-                onChange(QuestionDraft(selected: [], custom: "", skipped: !draft.skipped))
+                MobileHaptics.selection()
+                var next = draft
+                next.skipped.toggle()
+                onChange(next)
             } label: {
-                Label(draft.skipped ? "已跳过此题" : "跳过此题",
+                Label(draft.skipped ? "已跳过此题（点按恢复）" : "跳过此题",
                       systemImage: draft.skipped ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 12))
+                    .font(.footnote.weight(draft.skipped ? .medium : .regular))
+                    .foregroundStyle(draft.skipped ? Color.orange : Color.secondary)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
         }
     }
 
     @ViewBuilder
     private func detailView(_ detail: String) -> some View {
         if item.approveLabel == nil {
-            Text(detail).font(.system(size: 13)).foregroundStyle(.secondary)
+            Text(detail).font(.footnote).foregroundStyle(.secondary)
         } else {
-            DisclosureGroup("查看计划") {
-                ScrollView {
-                    AssistantMessageView(text: detail, reasoning: nil)
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { planExpanded.toggle() }
+                    MobileHaptics.selection()
+                } label: {
+                    HStack(spacing: 6) {
+                        Label("计划内容", systemImage: "doc.text")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(planExpanded ? 0 : -90))
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxHeight: 240)
-                .padding(.top, 6)
+                .buttonStyle(.plain)
+                if planExpanded {
+                    Divider().padding(.horizontal, 12)
+                    AssistantMessageView(text: detail, reasoning: nil, showCopy: false)
+                        .padding(12)
+                }
             }
-            .font(.system(size: 13))
+            .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
         }
     }
 
     private func optionRow(_ option: String) -> some View {
-        let selected = draft.selected.contains(option)
+        let selected = !draft.skipped && draft.selected.contains(option)
         let approved = option == item.approveLabel
         return Button {
             var next = draft
@@ -612,25 +978,40 @@ private struct QuestionItemView: View {
                 next.selected = [option]
                 next.custom = ""
             }
-            onChange(next)
+            MobileHaptics.selection()
+            withAnimation(.easeInOut(duration: 0.14)) {
+                onChange(next)
+            }
         } label: {
-            HStack(alignment: .top, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: selected
                       ? (item.multiSelect ? "checkmark.square.fill" : "largecircle.fill.circle")
                       : (item.multiSelect ? "square" : "circle"))
+                    .font(.body)
                     .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(option).font(.system(size: 15)).foregroundStyle(.primary)
+                    Text(option)
+                        .font(.subheadline.weight(selected ? .medium : .regular))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if approved {
-                        Text("同意执行").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text("同意执行").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(selected ? Color.accentColor.opacity(0.12) : Color(uiColor: .systemBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(selected ? Color.accentColor.opacity(0.5) : Color.primary.opacity(0.08), lineWidth: selected ? 1.2 : 0.5)
+            )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MobilePressedButtonStyle(pressedScale: 0.99))
     }
 
     private var customBinding: Binding<String> {
@@ -640,7 +1021,9 @@ private struct QuestionItemView: View {
                 var next = draft
                 next.custom = value
                 next.skipped = false
-                if !item.multiSelect { next.selected = [] }
+                if !item.multiSelect && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    next.selected = []
+                }
                 onChange(next)
             })
     }

@@ -12,6 +12,8 @@ struct MobileChatActivity: Identifiable, Equatable {
     var failed = false
     var cancelled = false
     var output: String?
+    /// Durable image references returned by this tool (e.g. `read_image` or screenshots).
+    var images: [MobileImageRef] = []
     var jobIDs: [String] = []
     private(set) var exitCode: Int?
     private(set) var signal: String?
@@ -44,6 +46,11 @@ struct MobileChatActivity: Identifiable, Equatable {
             return block["text"] as? String
         }.joined(separator: "\n\n")
         output = text.isEmpty ? nil : text
+        images = blocks.compactMap { block -> MobileImageRef? in
+            guard block["type"] as? String == "image",
+                  let wire = block["attachment"] as? [String: Any] else { return nil }
+            return MobileImageRef(wire: wire)
+        }
         exitCode = nil
         signal = nil
         // Shell renderers own these trailing markers; arbitrary tool text does not imply an exit status.

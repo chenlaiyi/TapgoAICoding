@@ -57,4 +57,23 @@ final class MobileChatActivityTests: XCTestCase {
         XCTAssertFalse(read.failed)
     }
 
+    func testToolResultRetainsReturnedImageReferences() {
+        var activity = MobileChatActivity(id: "img-1", name: "read_image", detail: "screen.png", category: "读取图片")
+        activity.receive(["message": ["content": [
+            ["type": "text", "text": "已读取截图"],
+            ["type": "image", "attachment": [
+                "attachmentId": "sha256:abc",
+                "mediaType": "image/png",
+                "bytes": 2048,
+                "width": 800,
+                "height": 600,
+                "name": "screen.png",
+            ]],
+        ]]])
+        XCTAssertEqual(activity.output, "已读取截图")
+        XCTAssertEqual(activity.images.count, 1)
+        XCTAssertEqual(activity.images.first?.attachmentID, "sha256:abc")
+        XCTAssertEqual(activity.images.first?.name, "screen.png")
+    }
+
 }

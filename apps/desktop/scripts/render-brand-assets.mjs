@@ -20,6 +20,12 @@ const iconFiles = [
 ]
 await Promise.all(iconFiles.map((path) => writeFile(at(path), transparentApp)))
 await writeFile(at('../../mobile/ios/Assets.xcassets/AppIcon.appiconset/icon-1024.png'), app)
+const widgetMask = Buffer.from('<svg width="1008" height="1008" xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="1008" height="1008" rx="236" ry="236" fill="white"/></svg>')
+const widgetBase = await sharp(app).extract({ left: 8, top: 8, width: 1008, height: 1008 }).ensureAlpha().composite([{ input: widgetMask, blend: 'dest-in' }]).png().toBuffer()
+await Promise.all([
+  sharp(widgetBase).resize(80, 80).png({ compressionLevel: 9 }).toFile(at('../../mobile/ios/Widgets/Assets.xcassets/WidgetLogo.imageset/widget-logo@2x.png')),
+  sharp(widgetBase).resize(120, 120).png({ compressionLevel: 9 }).toFile(at('../../mobile/ios/Widgets/Assets.xcassets/WidgetLogo.imageset/widget-logo@3x.png')),
+])
 await Promise.all([
   'resources/icon.svg', 'resources/icon-macos.svg', 'resources/icon-windows.svg',
   '../web/public/favicon.svg', '../web/public/favicon-dark.svg',

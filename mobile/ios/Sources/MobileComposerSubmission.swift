@@ -192,19 +192,40 @@ struct MobileComposerTransport {
         return content
     }
 
-    /// Sends one chat prompt or composer command.
+    /// Sends one chat prompt, composer command, or continuable subagent prompt.
     /// - Parameters:
     ///   - text: Message text exactly as typed.
     ///   - attachments: Draft attachments submitted with the text.
-    ///   - mode: Composer mode that selects the command path.
+    ///   - mode: Composer mode that selects the command path (ignored for subagents).
     ///   - sessionId: Session receiving the message.
     ///   - requestId: Submission identity the Host deduplicates by.
     ///   - delivery: whether a busy Session queues the message or steers the running turn.
+    ///   - imageLimits: Host image validation limits.
+    ///   - subagent: optional child subagent context; when present, routes through `subagents/prompt`.
     ///   - beforeDelivery: persists the submission after preparation and before the final request.
     func submit(text: String, attachments: [MobileDraftAttachment], mode: MobileComposerMode,
                 sessionId: String, requestId: String,
                 delivery: MobilePromptDelivery = .queue,
+                imageLimits: MobileImageLimits = .fallback,
+                subagent: MobileSubagentContext? = nil,
                 beforeDelivery: () throws -> Void = {}) async throws {
+        if let subagent {
+            guard subagent.isContinuable else {
+                throw MobileComposerFailure.rejected(subagent.readOnlyNotice)
+            }
+            try MobileImageNormalizer.validateBatch(attachments, limits: imageLimits)
+            let content = try await content(text: text, attachments: attachments, sessionId: subagent.childSessionId)
+            try beforeDelivery()
+            _ = try await call("subagents/prompt",
+                               args: MobileSubagentContext.promptArguments(
+                                   childSessionId: subagent.childSessionId,
+                                   requestId: requestId,
+                                   delivery: delivery,
+                                   content: content,
+                                   timeZoneIdentifier: TimeZone.current.identifier),
+                               timeout: Self.promptTimeout)
+            return
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if mode == .goal {
             let control = trimmed.lowercased()
@@ -216,6 +237,7 @@ struct MobileComposerTransport {
         if mode == .plan && trimmed == "off" {
             throw MobileComposerFailure.rejected("请填写具体方案要求；退出方案模式请使用退出按钮")
         }
+        try MobileImageNormalizer.validateBatch(attachments, limits: imageLimits)
         let content = try await content(text: text, attachments: attachments, sessionId: sessionId)
         try beforeDelivery()
         if let command = mode.command {
@@ -226,6 +248,111 @@ struct MobileComposerTransport {
                 "sessionId": sessionId, "mode": delivery.rawValue, "content": content,
                 "clientTimeZone": TimeZone.current.identifier]], timeout: Self.promptTimeout)
         }
+    }
+
+    /// Requests cancellation of a running continuable child subagent via `subagents/interruptByUser`.
+    /// - Parameter childSessionId: child Session id.
+    func interruptSubagent(childSessionId: String) async throws {
+        _ = try await call("subagents/interruptByUser",
+                           args: MobileSubagentContext.interruptArguments(childSessionId: childSessionId),
+                           timeout: 15)
+    }
+
+    /// Switches the model route of a continuable child subagent via `subagents/selectModelByUser`.
+    /// - Parameters:
+    ///   - childSessionId: child Session id.
+    ///   - provider: provider id.
+    ///   - model: model id.
+    ///   - effort: optional reasoning effort id.
+    func selectSubagentModel(childSessionId: String, provider: String, model: String, effort: String?) async throws {
+        _ = try await call("subagents/selectModelByUser",
+                           args: MobileSubagentContext.selectModelArguments(
+                               childSessionId: childSessionId,
+                               provider: provider,
+                               model: model,
+                               reasoningEffort: effort),
+                           timeout: 15)
+    }
+
+    /// Reads the Host's speech-to-text catalog (`speech/catalog`).
+    /// - Parameter timeout: request timeout in seconds.
+    /// - Returns: decoded speech catalog.
+    func fetchSpeechCatalog(timeout: TimeInterval = 5) async throws -> MobileSpeechCatalog {
+        let value = try await call("speech/catalog", args: [:], timeout: timeout)
+        guard let catalog = MobileSpeechCatalog.parse(value) else {
+            throw MobileComposerFailure.unavailable
+        }
+        return catalog
+    }
+
+    /// Sends canonical 16 kHz mono PCM16 WAV audio to `speech/transcribe`.
+    /// - Parameters:
+    ///   - wavData: canonical WAV bytes produced by `MobileWaveEncoder`.
+    ///   - providerId: optional Host provider id.
+    ///   - language: optional BCP-47 / ISO language hint.
+    ///   - timeout: transcription request timeout in seconds.
+    /// - Returns: transcribed text.
+    func transcribeSpeech(wavData: Data, providerId: String? = nil, language: String? = nil,
+                          timeout: TimeInterval = 90) async throws -> String {
+        var request: [String: Any] = ["audioBase64": wavData.base64EncodedString()]
+        if let providerId, !providerId.isEmpty { request["providerId"] = providerId }
+        if let language, !language.isEmpty { request["language"] = language }
+        let value = try await call("speech/transcribe", args: ["request": request], timeout: timeout)
+        guard let object = value as? [String: Any], let text = object["text"] as? String else {
+            throw MobileComposerFailure.unavailable
+        }
+        return text
+    }
+
+    /// Plans reading segments for one completed assistant reply via `readAloud/plan`.
+    /// - Parameters:
+    ///   - sessionId: owning Session id.
+    ///   - messageId: assistant message id.
+    ///   - timeout: request timeout in seconds.
+    /// - Returns: decoded reading plan.
+    func planReadAloud(sessionId: String, messageId: String, timeout: TimeInterval = 20) async throws -> MobileReadingPlan {
+        let value = try await call("readAloud/plan",
+                                   args: ["target": ["sessionId": sessionId, "messageId": messageId]],
+                                   timeout: timeout)
+        guard let plan = MobileReadingPlan.parse(value) else {
+            throw MobileComposerFailure.unavailable
+        }
+        return plan
+    }
+
+    /// Persists the preferred read-aloud voice via `readAloud/configure`.
+    /// - Parameters:
+    ///   - voice: provider voice id.
+    ///   - timeout: request timeout in seconds.
+    func configureReadAloud(voice: String, timeout: TimeInterval = 15) async throws {
+        _ = try await call("readAloud/configure", args: ["selection": ["voice": voice]], timeout: timeout)
+    }
+
+    /// Installs one official or external plugin bundle package on the Host via `pluginManager/installBundle`.
+    /// - Parameters:
+    ///   - spec: package specifier (for example `"@deepseek-ai/dsh-im-bundle"`).
+    ///   - timeout: installation timeout in seconds.
+    /// - Returns: Host change result payload.
+    func installBundle(spec: String, timeout: TimeInterval = 180) async throws -> [String: Any] {
+        let value = try await call("pluginManager/installBundle", args: ["spec": spec], timeout: timeout)
+        guard let object = value as? [String: Any] else {
+            throw MobileComposerFailure.unavailable
+        }
+        return object
+    }
+
+    /// Requests an empty-content continuation turn for an eligible failed Session.
+    /// - Parameters:
+    ///   - sessionId: Session eligible for continuation.
+    ///   - requestId: deduplication identity reused on timeout retries.
+    func continueGeneration(sessionId: String, requestId: String) async throws {
+        _ = try await call("session/prompt", args: ["request": [
+            "requestId": requestId,
+            "sessionId": sessionId,
+            "mode": MobilePromptDelivery.queue.rawValue,
+            "content": [[String: Any]](),
+            "clientTimeZone": TimeZone.current.identifier,
+        ]], timeout: Self.promptTimeout)
     }
 
     /// A message carrying a photo may need longer than the session's default before the Host answers.

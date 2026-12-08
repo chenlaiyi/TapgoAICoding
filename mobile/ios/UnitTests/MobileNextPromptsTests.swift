@@ -65,4 +65,15 @@ final class MobileNextPromptsTests: XCTestCase {
         XCTAssertEqual(composer.receiving(prompts, draft: ""), "")
     }
 
+    func testInlineSuggestionPrefersActionableAndSkipsEchoes() {
+        var prompts = MobileNextPrompts()
+        prompts.restore(["turn": 1, "status": "ready",
+                         "prompts": ["要不要继续？", "运行测试并修复失败"]], running: false)
+        XCTAssertEqual(prompts.inlineSuggestion(excluding: nil), "运行测试并修复失败")
+        prompts.restore(["turn": 2, "status": "ready", "prompts": ["要不要顺便检查日志？"]], running: false)
+        XCTAssertEqual(prompts.inlineSuggestion(excluding: nil), "要不要顺便检查日志？")
+        prompts.restore(["turn": 3, "status": "ready", "prompts": ["先修顶部第一行：加顶部渐隐"]], running: false)
+        XCTAssertNil(prompts.inlineSuggestion(excluding: "先修顶部第一行：加顶部渐隐"))
+    }
+
 }
