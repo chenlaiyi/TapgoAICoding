@@ -66,12 +66,18 @@ enum AXTextFormatter {
         return raw.hasPrefix("AX") ? String(raw.dropFirst(2)) : raw
     }
 
-    static func line(_ node: AXTextNode, level: Int, details: Bool = false) -> String {
-        let id = node.index.map { "[\($0)] " } ?? ""
-        return String(repeating: "  ", count: level) + "- " + id + body(node, details: details)
+    static func truncate(_ value: String, maxChars: Int?) -> String {
+        guard let maxChars, value.count > maxChars else { return value }
+        let omitted = value.count - maxChars
+        return String(value.prefix(maxChars)) + "... [truncated \(omitted) chars]"
     }
 
-    static func body(_ node: AXTextNode, details: Bool, inlineFocusAndSelection: Bool = true) -> String {
+    static func line(_ node: AXTextNode, level: Int, details: Bool = false, maxValueChars: Int? = nil) -> String {
+        let id = node.index.map { "[\($0)] " } ?? ""
+        return String(repeating: "  ", count: level) + "- " + id + body(node, details: details, maxValueChars: maxValueChars)
+    }
+
+    static func body(_ node: AXTextNode, details: Bool, inlineFocusAndSelection: Bool = true, maxValueChars: Int? = nil) -> String {
         func singleLineRole(_ name: String) -> String {
             !inlineFocusAndSelection && name.contains(where: \.isNewline) ? String(reflecting: name) : name
         }
@@ -101,7 +107,7 @@ enum AXTextFormatter {
         // Empty values distinguish an unfilled input from its placeholder.
         if let value = node.value, value.isEmpty, AXTextNode.valueRoles.contains(node.role) { line += " value=\"\"" }
         else if node.value == nil && AXTextNode.valueRoles.contains(node.role) { line += " value=unavailable" }
-        else { field(node.value, prefix: " = ", deduplicate: false) }
+        else { field(node.value.map { truncate($0, maxChars: maxValueChars) }, prefix: " = ", deduplicate: false) }
         field(node.placeholder, prefix: " placeholder=", deduplicate: false)
         field(node.description, prefix: " description=")
         field(node.help, prefix: " help=")
@@ -110,7 +116,7 @@ enum AXTextFormatter {
         if inlineFocusAndSelection {
             if node.invalidSelection { line += " selection=unavailable" }
             else if let range = node.selectedRange { line += " selection=[\(range.location),\(range.length)]" }
-            if let text = node.selectedText, !text.isEmpty { line += " selectedText=\(String(reflecting: text))" }
+            if let text = node.selectedText, !text.isEmpty { line += " selectedText=\(String(reflecting: truncate(text, maxChars: maxValueChars)))" }
         }
         var actions: [String] = []
         for raw in node.actions {

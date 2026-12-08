@@ -100,21 +100,41 @@ final class WindowCapture: @unchecked Sendable {
             trace?.mark("capture-config.begin")
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let expected = target.window.bounds
-            guard window.frame.origin.x == expected.x, window.frame.origin.y == expected.y,
-                  window.frame.width == expected.width, window.frame.height == expected.height,
-                  filter.contentRect.width == expected.width, filter.contentRect.height == expected.height else {
+            let expectedRect = CGRect(x: expected.x, y: expected.y, width: expected.width, height: expected.height)
+            let contentSize = CGRect(origin: .zero, size: filter.contentRect.size).integral
+            let expectedSize = CGRect(origin: .zero, size: expectedRect.size).integral
+            guard window.frame.integral == expectedRect.integral,
+                  contentSize.width == expectedSize.width, contentSize.height == expectedSize.height else {
                 finish(.failure(NativeFailure(code: "WINDOW_CHANGED", message: "Capture surface does not match the selected window point geometry"))); return
             }
             let configuration = SCStreamConfiguration()
             let scale = Double(filter.pointPixelScale)
-            let width = (filter.contentRect.width * scale).rounded(.up)
-            let height = (filter.contentRect.height * scale).rounded(.up)
+            let sourceWidth: Double
+            let sourceHeight: Double
+            if let crop = target.crop {
+                configuration.sourceRect = CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
+                sourceWidth = crop.width
+                sourceHeight = crop.height
+            } else {
+                sourceWidth = filter.contentRect.width
+                sourceHeight = filter.contentRect.height
+            }
+            var width = (sourceWidth * scale).rounded(.up)
+            var height = (sourceHeight * scale).rounded(.up)
+            if let maxLongEdge = target.maxLongEdge, maxLongEdge > 0 {
+                let longest = max(width, height)
+                if longest > Double(maxLongEdge) {
+                    let ratio = Double(maxLongEdge) / longest
+                    width = max(1, (width * ratio).rounded())
+                    height = max(1, (height * ratio).rounded())
+                }
+            }
             guard let pixelsWide = Int(exactly: width), let pixelsHigh = Int(exactly: height), pixelsWide > 0, pixelsHigh > 0 else {
                 finish(.failure(NativeFailure(code: "NATIVE_ERROR", message: "Capture reported invalid pixel dimensions"))); return
             }
             configuration.width = pixelsWide
             configuration.height = pixelsHigh
-            configuration.showsCursor = false
+            configuration.showsCursor = target.showsCursor
             // Attached sheets can otherwise capture the entire document window scaled to the sheet's dimensions.
             if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
             configuration.ignoreShadowsSingleWindow = true

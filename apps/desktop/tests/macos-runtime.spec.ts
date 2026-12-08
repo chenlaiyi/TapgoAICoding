@@ -3,10 +3,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { signMacOSRuntime } from '../scripts/macos-runtime.ts'
-import { signMacOSRuntimeCode, verifyMacOSNotarizedApplication, verifyMacOSRuntimeCode } from '../scripts/verify-macos-signature.mjs'
+import {
+  signMacOSRuntimeCode,
+  verifyMacOSNotarizedApplication,
+  verifyMacOSRuntimeCode,
+  verifyMacOSSignature,
+} from '../scripts/verify-macos-signature.mjs'
 
 vi.mock('../scripts/verify-macos-signature.mjs', () => ({
-  signMacOSRuntimeCode: vi.fn(), verifyMacOSNotarizedApplication: vi.fn(), verifyMacOSRuntimeCode: vi.fn(),
+  signMacOSRuntimeCode: vi.fn(),
+  verifyMacOSNotarizedApplication: vi.fn(),
+  verifyMacOSRuntimeCode: vi.fn(),
+  verifyMacOSSignature: vi.fn(),
 }))
 const roots: string[] = []
 function root(): string {
@@ -82,6 +90,29 @@ it('rejects a helper bundle that fails notarized-application verification before
   machO(join(path, 'addon.node'))
   vi.mocked(verifyMacOSNotarizedApplication).mockImplementationOnce(() => { throw new Error('stapler validate exited with 65') })
   await expect(signMacOSRuntime(path, 'com.example.app', identity, 'arm64')).rejects.toThrow('stapler validate')
+  expect(signMacOSRuntimeCode).not.toHaveBeenCalled()
+})
+
+it('verifies the Computer Use helper signature without notarization under legacy Tapgo signing', async () => {
+  vi.stubEnv('DSH_DESKTOP_APP_ID', 'com.tapgo.aicoding')
+  vi.stubEnv('TAPGO_DESKTOP_SKIP_NOTARIZATION', '1')
+  const path = root()
+  machO(join(path, helperBundle, 'Contents/MacOS/dsh-cua-native'))
+  machO(join(path, 'addon.node'))
+  await expect(signMacOSRuntime(path, 'com.tapgo.aicoding', identity, 'arm64')).resolves.toBe(1)
+  expect(verifyMacOSSignature).toHaveBeenCalledExactlyOnceWith(join(path, helperBundle), identity, true)
+  expect(verifyMacOSNotarizedApplication).not.toHaveBeenCalled()
+  expect(signMacOSRuntimeCode).toHaveBeenCalledExactlyOnceWith(join(path, 'addon.node'), expect.any(String), identity, undefined)
+})
+
+it('rejects an invalid helper bundle signature under legacy Tapgo signing before signing any file', async () => {
+  vi.stubEnv('DSH_DESKTOP_APP_ID', 'com.tapgo.aicoding')
+  vi.stubEnv('TAPGO_DESKTOP_SKIP_NOTARIZATION', '1')
+  const path = root()
+  machO(join(path, helperBundle, 'Contents/MacOS/dsh-cua-native'))
+  machO(join(path, 'addon.node'))
+  vi.mocked(verifyMacOSSignature).mockImplementationOnce(() => { throw new Error('codesign exited with 1') })
+  await expect(signMacOSRuntime(path, 'com.tapgo.aicoding', identity, 'arm64')).rejects.toThrow('codesign')
   expect(signMacOSRuntimeCode).not.toHaveBeenCalled()
 })
 

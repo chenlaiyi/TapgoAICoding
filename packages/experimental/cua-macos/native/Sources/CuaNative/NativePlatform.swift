@@ -12,6 +12,7 @@ struct ApplicationInfo: Sendable {
     let path: String?
     let executablePath: String?
     let regular: Bool
+    var accessory: Bool = false
     func matches(_ selector: String) -> Bool {
         name?.caseInsensitiveCompare(selector) == .orderedSame || bundleID == selector || String(pid) == selector
             || (selector.hasPrefix("/") && path.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
@@ -25,6 +26,7 @@ struct ApplicationInfo: Sendable {
         var value: [String: JSONValue] = ["pid": .number(Double(pid))]
         if let name { value["name"] = .string(name) }
         if let bundleID { value["bundleId"] = .string(bundleID) }
+        if accessory && !regular { value["isBackground"] = .bool(true) }
         return .object(value)
     }
 }
@@ -32,13 +34,15 @@ struct ApplicationCatalogSnapshot: Sendable {
     let applications: [ApplicationInfo]
     let frontPID: Int32?
     var selectableApplications: [ApplicationInfo] { applications.filter { $0.regular && $0.name != nil } }
+    var backgroundSelectableApplications: [ApplicationInfo] { applications.filter { ($0.regular || $0.accessory) && $0.name != nil } }
     func application(_ pid: Int32) -> ApplicationInfo? { applications.first { $0.pid == pid } }
 }
 @MainActor enum ApplicationCatalog {
     static func snapshot() -> ApplicationCatalogSnapshot {
         let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.map { app in
             ApplicationInfo(pid: app.processIdentifier, name: app.localizedName, bundleID: app.bundleIdentifier,
-                            path: app.bundleURL?.path, executablePath: app.executableURL?.path, regular: app.activationPolicy == .regular)
+                            path: app.bundleURL?.path, executablePath: app.executableURL?.path,
+                            regular: app.activationPolicy == .regular, accessory: app.activationPolicy == .accessory)
         }
         return ApplicationCatalogSnapshot(applications: apps, frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
@@ -191,6 +195,34 @@ enum NativePlatform {
     private static func windowRows() -> [[String: Any]] {
         CGWindowListCopyWindowInfo(.excludeDesktopElements, kCGNullWindowID) as? [[String: Any]] ?? []
     }
+    private static func displayMetrics(for bounds: WindowBounds) -> (displayID: UInt32, scaleFactor: Double)? {
+        let rect = CGRect(x: bounds.x, y: bounds.y, width: max(1, bounds.width), height: max(1, bounds.height))
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithRect(rect, 1, &displayID, &count) == .success, count > 0, displayID != 0 else { return nil }
+        let scale: Double
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 {
+            scale = Double(mode.pixelWidth) / Double(mode.width)
+        } else {
+            scale = 1
+        }
+        return (displayID, scale)
+    }
+    @MainActor static func displays() -> [DisplayInfo] {
+        let mainID = CGMainDisplayID()
+        let mainHeight = CGDisplayBounds(mainID).height
+        func quartzBounds(_ rect: NSRect) -> WindowBounds {
+            WindowBounds(x: rect.origin.x, y: mainHeight - (rect.origin.y + rect.size.height),
+                         width: rect.size.width, height: rect.size.height)
+        }
+        return NSScreen.screens.compactMap { screen in
+            guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return nil }
+            return DisplayInfo(displayID: id, isMain: id == mainID,
+                               bounds: quartzBounds(screen.frame),
+                               visibleBounds: quartzBounds(screen.visibleFrame),
+                               scaleFactor: Double(screen.backingScaleFactor))
+        }
+    }
     private static func windowInfo(_ rows: [[String: Any]], includeSpaces: Bool) -> [WindowInfo] {
         let memberships = includeSpaces
             ? WindowSpaces().memberships(windowIDs: rows.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }) : [:]
@@ -200,10 +232,12 @@ enum NativePlatform {
             let raw = row[kCGWindowBounds as String] as? [String: NSNumber] ?? [:]
             let bounds = WindowBounds(x: raw["X"]?.doubleValue ?? 0, y: raw["Y"]?.doubleValue ?? 0,
                                       width: raw["Width"]?.doubleValue ?? 0, height: raw["Height"]?.doubleValue ?? 0)
+            let display = includeSpaces ? displayMetrics(for: bounds) : nil
             return WindowInfo(windowID: id, pid: pid, appName: row[kCGWindowOwnerName as String] as? String ?? "",
                               title: row[kCGWindowName as String] as? String ?? "", bounds: bounds,
                               isOnScreen: (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false,
-                              onCurrentSpace: memberships[id]?.onCurrentSpace, layer: (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0)
+                              onCurrentSpace: memberships[id]?.onCurrentSpace, layer: (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0,
+                              displayID: display?.displayID, scaleFactor: display?.scaleFactor)
         }
     }
     static func frontPID() -> Int32? { WindowSpaces().frontPID() }
@@ -223,8 +257,15 @@ enum NativePlatform {
         let point = WindowGeometry.appKitPoint(quartzPoint, mainDisplayHeight: CGDisplayBounds(CGMainDisplayID()).height)
         return NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
     }
+    /// Query a single WindowServer window in O(1) without enumerating every window on the system.
+    static func windowInfo(for id: UInt32) -> WindowInfo? {
+        var identifier = UnsafeRawPointer(bitPattern: UInt(id))
+        let identifiers = CFArrayCreate(kCFAllocatorDefault, &identifier, 1, nil)
+        guard let rows = CGWindowListCreateDescriptionFromArray(identifiers) as? [[String: Any]], !rows.isEmpty else { return nil }
+        return windowInfo(rows, includeSpaces: false).first { $0.windowID == id }
+    }
     static func ownedWindow(_ pid: Int32, _ id: UInt32) throws -> WindowInfo {
-        try requireOwnedWindow(pid, windows(allLayers: true).first { $0.windowID == id })
+        try requireOwnedWindow(pid, windowInfo(for: id))
     }
     static func requireOwnedWindow(_ pid: Int32, _ window: WindowInfo?) throws -> WindowInfo {
         guard let window else { throw NativeFailure(code: "WINDOW_UNAVAILABLE", message: "Window closed or is unavailable; refresh getWindows") }

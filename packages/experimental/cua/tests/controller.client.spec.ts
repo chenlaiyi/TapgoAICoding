@@ -23,6 +23,7 @@ function fixture() {
     openSettings: vi.fn<CuaRemote['openSettings']>(async () => ({ ok: true, value: undefined })),
     revoke: vi.fn<CuaRemote['revoke']>(async () => ({ ok: true, value: undefined })),
     retryApproval: vi.fn<CuaRemote['retryApproval']>(async () => ({ ok: true, value: undefined })),
+    restartHelper: vi.fn<CuaRemote['restartHelper']>(async () => ({ ok: true, value: undefined })),
     enablePersistentPtc: vi.fn<CuaRemote['enablePersistentPtc']>(async () => ({ ok: true, value: undefined })),
   }
   let locale = 'zh'

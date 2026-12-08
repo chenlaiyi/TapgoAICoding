@@ -4,7 +4,7 @@ import Foundation
 import Testing
 @testable import CuaNative
 
-// quietAt 0 passes admission; a value beyond the last fixed check remains busy.
+// quietAt 0 passes admission; zero idle age backs off by the full interval until the deadline.
 @Test(arguments: ["show", "activate", "click"], [0, 1, 2, 3, 4, 5])
 @MainActor func actionsDispatchOnTheFirstQuietCheck(_ method: String, quietAt: Int) async throws {
     let intervalMs = method == "activate" ? 1000 : 500
@@ -16,7 +16,7 @@ import Testing
     let desktop = DesktopInputActivity(configuration: try HelperConfiguration(arguments: []), sample: { scope in
         #expect(scope == (method == "click" ? .all : .keyboard))
         defer { samples += 1 }
-        return samples >= quietAt ? quietAge : quietAge - 0.001
+        return samples >= quietAt ? quietAge : 0
     }, now: { tick }, backoff: { duration in waits.append(duration); tick += duration })
     do {
         _ = try await desktop.perform(method, protection: method == "click" ? .system : .window) { _, check in
@@ -29,6 +29,19 @@ import Testing
     let retries = min(quietAt, maxRetries)
     #expect(waits == Array(repeating: Duration.milliseconds(intervalMs), count: retries))
     #expect(samples == retries + 1 && dispatches == (quietAt <= maxRetries ? 1 : 0))
+}
+
+@Test @MainActor func backoffSleepsExactQuietDeficitClampedAtFloor() async throws {
+    var tick = ContinuousClock.now
+    var waits: [Duration] = []
+    var samples = 0
+    let ages = [0.25, 0.499, 0.5]
+    let desktop = DesktopInputActivity(configuration: try HelperConfiguration(arguments: []), sample: { _ in
+        defer { samples += 1 }
+        return ages[min(samples, ages.count - 1)]
+    }, now: { tick }, backoff: { duration in waits.append(duration); tick += duration })
+    _ = try await desktop.perform("click", protection: .system) { _, check in try check(); return .bool(true) }
+    #expect(waits == [.milliseconds(250), .milliseconds(20)])
 }
 
 @Test @MainActor func eachActionUsesItsConfiguredIntervalDeadlineAndInputEvents() async throws {
@@ -190,9 +203,9 @@ func systemInputWaitsForThePointerToSettleAfterApproval(_ pointerMovementMs: Int
     let configuration = try HelperConfiguration(arguments: [])
     let desktop = DesktopInputActivity(configuration: configuration, sample: events.idleTime,
         now: { tick }, backoff: { delay in
-            #expect(delay == .milliseconds(500))
             waits += 1
-            time += 0.5
+            let seconds = delay / .seconds(1)
+            time += seconds
             lastUserInput = min(time, 10 + Double(pointerMovementMs) / 1000)
             tick += delay
         })

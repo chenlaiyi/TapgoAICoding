@@ -39,6 +39,7 @@ struct AXReadDelivery {
     private let scheduler: RequestScheduler
     private let onClose: @MainActor @Sendable () -> Void
     private let onFatal: @Sendable (NativeFailure, Double) -> Void
+    private let onRestart: @MainActor @Sendable () -> Void
     private var deadline: NativeDeadline?
     private var active: UUID?
     private var operation: Task<Void, Never>?
@@ -54,7 +55,8 @@ struct AXReadDelivery {
          cancellation: CancellationLatch, scheduler: RequestScheduler, writer: JSONLWriter, permissions: SystemPermissions, connectionID: UUID,
          activity: RecentActivity, inputMonitor: ExternalInputMonitor,
          onClose: @escaping @MainActor @Sendable () -> Void,
-         onFatal: @escaping @Sendable (NativeFailure, Double) -> Void) {
+         onFatal: @escaping @Sendable (NativeFailure, Double) -> Void,
+         onRestart: @escaping @MainActor @Sendable () -> Void = {}) {
         self.configuration = configuration
         self.capture = capture
         self.permissions = permissions
@@ -69,6 +71,7 @@ struct AXReadDelivery {
         self.scheduler = scheduler
         self.onClose = onClose
         self.onFatal = onFatal
+        self.onRestart = onRestart
         worker = AXWorker(cancellation: cancellation, axTimeout: configuration.axTimeoutSeconds,
                           textEventInterval: configuration.textEventIntervalSeconds, maxClickHoldMs: configuration.maxClickHoldMs,
                           heldInputs: scheduler.heldInputs, connectionID: connectionID)
@@ -137,33 +140,26 @@ struct AXReadDelivery {
                 requestID = .string(request.id)
                 let params = try RequestParameters(request)
                 if request.method == "screenshot" { try self.capture.requireAvailable() }
+                if let failure = control.failure { throw failure }
                 let result: JSONValue
-                if request.method == "takeWindowActivity" || request.method == "clearWindowActivity" {
-                    // This query reads in-memory history and must not wait for another client's desktop operation.
-                    if request.method == "takeWindowActivity" {
-                        guard let values = params.values["observations"]?.object else { throw RequestParameters.invalid("Missing window observations") }
-                        let observations = try values.mapValues { value in
-                            guard let time = value.string.flatMap(UInt64.init) else { throw RequestParameters.invalid("Invalid observation time") }
-                            return time
-                        }
-                        result = .array(activity.take(owner: connectionID, handle: try params.string("appHandle"), observations: observations))
-                    } else {
-                        activity.clear(connectionID)
-                        result = .null
-                    }
-                    if !activity.hasInterests { inputMonitor.stop() }
+                let restartRequested = request.method == "restartHelper"
+                if Self.immediateMetadataMethods.contains(request.method) {
+                    control.startOperation()
+                    result = try await self.executeImmediate(request, params: params, deadline: requestDeadline, trace: trace)
+                } else if Self.concurrentObservationMethods.contains(request.method) {
+                    control.startOperation()
+                    result = try await self.execute(request, params: params, deadline: requestDeadline, trace: trace)
                 } else {
-                    let protection = DesktopInputActivity.protection(request.method, params: params)
-                    result = try await desktopInput.perform(request.method, protection: protection) { deadline, check in
-                        try await self.scheduler.perform(cancellation: self.cancellation, queueDeadline: deadline) {
-                            try check()
-                            control.startOperation()
-                            return try await self.execute(request, params: params, deadline: requestDeadline, trace: trace)
-                        }
-                    }
+                    result = try await self.executeDesktopLane(request, params: params, control: control, deadline: requestDeadline, trace: trace)
                 }
                 if let failure = control.failure { throw failure }
                 response = .object(["id": requestID, "result": result])
+                if restartRequested {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(20))
+                        self?.onRestart()
+                    }
+                }
             } catch let error as NativeFailure {
                 let failure = control.failure ?? error
                 trace?.mark("helper.failed", errorCode: failure.code)
@@ -210,6 +206,72 @@ struct AXReadDelivery {
         if let operation { control.attach(operation) }
     }
 
+    /// Read-only queries and metadata that never mutate desktop state and must not queue behind input.
+    private static let immediateMetadataMethods: Set<String> = [
+        "takeWindowActivity", "clearWindowActivity", "getCapabilities", "permissionStatus",
+        "applicationIcons", "getActionSchema", "getDisplays", "getHeldInputs",
+        "listApps", "findApps", "listWindows", "restartHelper",
+    ]
+
+    /// Concurrent observation and capture operations run outside RequestScheduler across clients.
+    private static let concurrentObservationMethods: Set<String> = [
+        "getState", "getFocusedElement", "getElementAtPoint", "listActions", "waitFor", "screenshot",
+    ]
+
+    private func executeImmediate(_ request: NativeRequest, params: RequestParameters,
+                                  deadline: ContinuousClock.Instant, trace: ScreenshotTrace?) async throws -> JSONValue {
+        try cancellation.check()
+        if request.method == "takeWindowActivity" || request.method == "clearWindowActivity" {
+            let result: JSONValue
+            if request.method == "takeWindowActivity" {
+                guard let values = params.values["observations"]?.object else { throw RequestParameters.invalid("Missing window observations") }
+                let observations = try values.mapValues { value in
+                    guard let time = value.string.flatMap(UInt64.init) else { throw RequestParameters.invalid("Invalid observation time") }
+                    return time
+                }
+                result = .array(activity.take(owner: connectionID, handle: try params.string("appHandle"), observations: observations))
+            } else {
+                activity.clear(connectionID)
+                result = .null
+            }
+            if !activity.hasInterests { inputMonitor.stop() }
+            return result
+        }
+        if request.method == "restartHelper" {
+            return .object(["restarting": .bool(true)])
+        }
+        return try await execute(request, params: params, deadline: deadline, trace: trace)
+    }
+
+    private func executeDesktopLane(_ request: NativeRequest, params: RequestParameters, control: NativeRequestControl,
+                                    deadline: ContinuousClock.Instant, trace: ScreenshotTrace?) async throws -> JSONValue {
+        // No-op activate/show avoids the 500ms-2000ms user-activity input gap when target is already satisfied.
+        if request.method == "activate", let handle = params.values["appHandle"]?.string, await worker.isAlreadyFront(handle) {
+            let fastResult: JSONValue? = try await scheduler.performTyped(cancellation: cancellation) {
+                guard await self.worker.isAlreadyFront(handle) else { return nil }
+                control.startOperation()
+                return try await self.execute(request, params: params, deadline: deadline, trace: trace)
+            }
+            if let fastResult { return fastResult }
+        }
+        if request.method == "show", await worker.isAlreadyVisibleForShow(params) {
+            let fastResult: JSONValue? = try await scheduler.performTyped(cancellation: cancellation) {
+                guard await self.worker.isAlreadyVisibleForShow(params) else { return nil }
+                control.startOperation()
+                return try await self.execute(request, params: params, deadline: deadline, trace: trace)
+            }
+            if let fastResult { return fastResult }
+        }
+        let protection = DesktopInputActivity.protection(request.method, params: params)
+        return try await desktopInput.perform(request.method, protection: protection) { queueDeadline, check in
+            try await self.scheduler.perform(cancellation: self.cancellation, queueDeadline: queueDeadline) {
+                try check()
+                control.startOperation()
+                return try await self.execute(request, params: params, deadline: deadline, trace: trace)
+            }
+        }
+    }
+
     private func cancelRequest(_ failure: NativeFailure) {
         let grace = configuration.shutdownGraceSeconds
         let onFatal = self.onFatal
@@ -245,9 +307,27 @@ struct AXReadDelivery {
         return result
     }
     private func dispatch(_ request: NativeRequest, params: RequestParameters, deadline: ContinuousClock.Instant, trace: ScreenshotTrace?) async throws -> JSONValue {
-        let requiresCatalog = ["getApp", "launchApp", "listApps", "findApps", "typeText", "pressKey", "sendKeyEvent", "click"].contains(request.method)
+        let requiresCatalog = ["getApp", "launchApp", "listApps", "findApps"].contains(request.method)
         let catalog = requiresCatalog ? ApplicationCatalog.snapshot() : ApplicationCatalogSnapshot(applications: [], frontPID: nil)
+        if ["typeText", "pressKey", "sendKeyEvent", "paste", "batch"].contains(request.method) {
+            KeyboardLayout.shared.refresh()
+        }
         let result: JSONValue
+        if request.method == "getDisplays" {
+            return .array(NativePlatform.displays().map(\.json))
+        }
+        if request.method == "getClipboard" {
+            let format = try params.optionalString("format") ?? "text"
+            let maxBytes = try params.optionalInteger("maxClipboardBytes", in: 1024...Int.max) ?? 1_048_576
+            return try clipboard.read(format: format, maxBytes: maxBytes)
+        }
+        if request.method == "setClipboard" {
+            let text = try params.string("text")
+            let format = try params.optionalString("format") ?? "text"
+            let maxBytes = try params.optionalInteger("maxClipboardBytes", in: 1024...Int.max) ?? 1_048_576
+            try clipboard.write(text: text, format: format, maxBytes: maxBytes)
+            return AXWorker.actionResult
+        }
         if request.method == "toggleMouse", try params.string("direction") == "up" {
             let dispatched = try scheduler.heldInputs.pointerUp(owner: .init(connection: connectionID,
                 app: params.string("appHandle")), window: params.windowID(), button: WindowPointerInput.button(params.string("mouseButton")))
@@ -278,7 +358,7 @@ struct AXReadDelivery {
             var installed: InstalledApplication?
             if request.method == "getApp" {
                 let selector = try params.string("selector")
-                if !catalog.selectableApplications.contains(where: { $0.matches(selector) }) && Int32(selector) == nil {
+                if !catalog.backgroundSelectableApplications.contains(where: { $0.matches(selector) }) && Int32(selector) == nil {
                     installed = try ApplicationDiscovery.applications(matching: selector, exact: true, limit: 1,
                                                                        cancellation: cancellation).first
                 }
@@ -321,6 +401,8 @@ struct AXReadDelivery {
                 }
                 let pid = try await ApplicationDiscovery.launch(plan.application, newInstance: plan.source != nil, cancellation: cancellation)
                 result = try await worker.finishLaunch(plan, pid: pid, catalog: ApplicationCatalog.snapshot())
+            case .waitFor(let spec):
+                result = try await AXWaitObserver.wait(spec, cancellation: cancellation)
             }
         }
         return result

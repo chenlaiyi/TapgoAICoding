@@ -132,6 +132,24 @@ struct WindowPoint: Sendable {
     let y: Double
 }
 
+struct DisplayInfo: Equatable, Sendable {
+    let displayID: UInt32
+    let isMain: Bool
+    let bounds: WindowBounds
+    let visibleBounds: WindowBounds
+    let scaleFactor: Double
+
+    var json: JSONValue {
+        .object([
+            "displayId": .string(String(displayID)),
+            "isMain": .bool(isMain),
+            "bounds": bounds.json,
+            "visibleBounds": visibleBounds.json,
+            "scaleFactor": .number(scaleFactor),
+        ])
+    }
+}
+
 struct WindowInfo: Sendable {
     let windowID: UInt32
     let pid: Int32
@@ -141,6 +159,8 @@ struct WindowInfo: Sendable {
     let isOnScreen: Bool
     let onCurrentSpace: Bool?
     var layer: Int = 0
+    var displayID: UInt32? = nil
+    var scaleFactor: Double? = nil
 
     /// Normal windows remain discoverable for restoration, including when minimized or on another Space.
     var isDiscoverable: Bool {
@@ -152,7 +172,10 @@ struct WindowInfo: Sendable {
             "windowId": .string(String(windowID)),
             "appName": .string(appName), "title": .string(title), "bounds": bounds.json,
             "isOnScreen": .bool(isOnScreen), "onCurrentSpace": onCurrentSpace.map(JSONValue.bool) ?? .null,
+            "layer": .number(Double(layer)),
         ]
+        if let displayID { record["displayId"] = .string(String(displayID)) }
+        if let scaleFactor { record["scaleFactor"] = .number(scaleFactor) }
         if !isDiscoverable { record["cacheOnly"] = .bool(true) }
         return .object(record)
     }

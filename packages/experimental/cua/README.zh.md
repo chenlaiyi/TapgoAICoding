@@ -39,7 +39,7 @@ kind: "package-reference"
 
 `cua` 在创建环境时安装一次。不要覆盖这个全局对象。需要重建损坏的环境时，在 `cua_run_code` 中执行 `process.exit(0)`；该次工具调用会因进程退出而返回失败。下一次调用启动新环境并恢复 `cua`。请重新创建其他变量，并重新选择应用和窗口。
 
-每次调用 `cua.getApp(selector)` 都会先读取提供方的当前能力，再选择应用。它会获取授权、按需在后台启动已停止的应用，不读取辅助功能树。在 macOS 上，`cua.listApps()` 返回每个运行进程的数字 `pid`。应用 ID 优先使用 bundle ID，没有 bundle ID 时使用 PID 字符串。遇到同名或相同 bundle ID 的多个进程，把 `String(row.pid)` 传给 `cua.getApp()` 即可选中对应进程。应用发现统一使用带有 `identity: string | null` 的 `CuaAppInfo`；将非 null 的 identity 原样传给 `getApp`，可区分相同 ID 的应用。`findApps("")` 和 `findApps(null)` 列出发现范围内的全部应用，不受 `maxAppMatches` 限制，响应大小和时间限制仍然有效。`cua.getState()` 返回 `{ apps: await cua.listApps(), browsers: [] }`。Windows 返回提供方给出的应用 ID，不提供 PID。`app.launch()` 请求新实例并返回 `ActionResult`；当前 App 对象保持原选择，启动后的应用和窗口通过发现接口取得。`app.activate()`、`app.getWindows()` 和 `app.getWindow(windowId)` 操作选定的应用；`getWindow` 返回对象时不发送原生请求；窗口校验遵循各提供方的规则。进行任何截图或指针输入前，必须选择应用及其一个窗口。元素操作前须显式读取 `app.getAccessibilityTree()` 或 `window.getAccessibilityTree()`。AX 读取失败时仍可截图。读取应用或窗口时，可以单独传入 `maxElements` 或 `maxDepth`。省略的参数使用当前平台配置。在单个 API 实例内，门面按应用句柄保存一份当前辅助功能快照，该句柄的所有应用对象和窗口对象共享它，包括重复选择；每次新读取都会使上一份快照失效。元素操作使用最新快照 ID，因此调用方应使用最新树中的元素 ID，不应假定旧 ID 仍指向同一控件。元素 ID 是不透明字符串。macOS 和 Windows 共用的原始 `getState` 结果可返回 `hasUnreadableElements: true`，表示本次树中有未能读到的元素。其他情况下可省略该字段。节点数或深度达到上限时，由 `truncated` 单独标记。
+每次调用 `cua.getApp(selector)` 都会先读取提供方的当前能力，再选择应用。它会获取授权、按需在后台启动已停止的应用，不读取辅助功能树。在 macOS 上，`cua.listApps()` 返回每个运行进程的数字 `pid`，并接受 `{ includeBackground: true }` 以包含运行中的辅助后台应用。应用 ID 优先使用 bundle ID，没有 bundle ID 时使用 PID 字符串。遇到同名或相同 bundle ID 的多个进程，把 `String(row.pid)` 传给 `cua.getApp()` 即可选中对应进程。应用发现统一使用带有 `identity: string | null` 的 `CuaAppInfo`；将非 null 的 identity 原样传给 `getApp`，可区分相同 ID 的应用。`findApps("")` 和 `findApps(null)` 列出发现范围内的全部应用，不受 `maxAppMatches` 限制，响应大小和时间限制仍然有效。`cua.getState()` 返回 `{ apps: await cua.listApps(), browsers: [] }`。Windows 返回提供方给出的应用 ID，不提供 PID。`app.launch()` 请求新实例并返回 `ActionResult`；当前 App 对象保持原选择，启动后的应用和窗口通过发现接口取得。`app.activate()`、`app.getWindows()` 和 `app.getWindow(windowId)` 操作选定的应用；`getWindow` 返回对象时不发送原生请求；窗口校验遵循各提供方的规则。进行任何截图或指针输入前，必须选择应用及其一个窗口。元素操作前须显式读取 `app.getAccessibilityTree()` 或 `window.getAccessibilityTree()`。截图、`getFocusedElement` 和 `getElementAtPoint` 不会使现有树快照失效。读取应用或窗口时，可以单独传入 `maxElements`、`maxDepth`、`maxValueChars`、`rootElementId`、`interactiveOnly`、`query` 和 `roles`。省略的参数使用当前平台配置。在单个 API 实例内，门面按窗口与应用级分别保留独立的辅助功能快照；单窗口读取只使该窗口快照失效，失败的应用级读取会使应用快照失效。元素操作自动匹配对应范围的快照 ID，因此调用方应使用对应范围最新树中的元素 ID，不应假定旧 ID 仍指向同一控件。元素 ID 是不透明字符串。macOS 和 Windows 共用的原始 `getState` 结果可返回 `hasUnreadableElements: true`，表示本次树中有未能读到的元素。其他情况下可省略该字段。节点数或深度达到上限时，由 `truncated` 单独标记。
 
 `getAccessibilityTree({ showDiff: true })` 请求查看与上一次可比较的观察之间的变化。省略 `showDiff` 或传 `false` 可读取完整树。原始 `getState` 接受相同参数。
 
@@ -57,11 +57,11 @@ kind: "package-reference"
 
 优先选择能完成任务且对用户打扰最小的操作。四级表示在后台操作，无需恢复窗口、切换焦点或使用系统鼠标键盘。先在后台读取辅助功能树。如果目标控件的默认动作能完成任务，优先调用 `invoke(id)`。调用该动作通常无需把应用切到前台，也绝不会移动鼠标指针。三级打扰用 `window.show()` 在后台恢复最小化窗口。二级打扰用 `app.activate()` 将目标应用切到前台。一级打扰用 `useSystemInput: true` 操作系统鼠标或键盘。
 
-允许请求后，支持系统输入的提供方允许 `mouseMove`、`toggleMouse`、`click`、`drag`、`pressKey` 和 `sendKeyEvent` 传入 `useSystemInput`。`true` 请求系统键鼠输入，省略或传 `false` 保留提供方的默认方式。`pressKey(key, modifiers, options)` 和 `sendKeyEvent(key, direction, options)` 的选项是第三个参数。
+允许请求后，支持系统输入的提供方允许 `mouseMove`、`toggleMouse`、`click`、`drag`、`scroll`、`gesture`、`pressKey`、`sendKeyEvent`、`typeText` 和 `paste` 传入 `useSystemInput`。`true` 请求系统键鼠输入，省略或传 `false` 保留提供方的默认方式。`pressKey(key, modifiers, options)` 和 `sendKeyEvent(key, direction, options)` 的选项是第三个参数。
 
-要在两次调用之间保持按下状态，可先调用 `win.toggleMouse('left', 'down')`，再对同一窗口调用 `win.toggleMouse('left', 'up')`。左键、右键和中键均可单独按下或松开。每次调用只在当前指针位置发送一个事件。
+要在两次调用之间保持按下状态，可先调用 `win.toggleMouse('left', 'down')`，再对同一窗口调用 `win.toggleMouse('left', 'up')`。左键、右键、中键、后退键和前进键均可单独按下或松开。每次调用只在当前指针位置发送一个事件。
 
-`click(target, { holdMs: 800 })` 按住鼠标按钮 800 毫秒后松开。`holdMs` 仅适用于 `click`；它接受非负整数，双击时应用于每次按下；0 表示按下后立即松开，不额外等待。提供方配置 `maxClickHoldMs` 限制显式按住时长，默认 5000 毫秒。指定时长后使用鼠标事件；省略时保留普通点击行为。按住时间计入操作超时，取消或超时会松开按钮。已接收的输入无法撤销；辅助进程被强制终止时无法保证松开。
+`click(target, { holdMs: 800 })` 按住鼠标按钮 800 毫秒后松开。`holdMs` 仅适用于 `click`；它接受非负整数，双击或三击时应用于每次按下；0 表示按下后立即松开，不额外等待。提供方配置 `maxClickHoldMs` 限制显式按住时长，默认 5000 毫秒。指定时长后使用鼠标事件；省略时保留普通点击行为。按住时间计入操作超时，取消或超时会松开按钮。已接收的输入无法撤销；辅助进程被强制终止时无法保证松开。
 
 ### 对话中的操作行
 
@@ -97,7 +97,7 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 <a id="understand-the-implementation"></a>
 ## 理解实现
 
-声明 `systemInput: true` 的提供方必须支持上述六个方法的显式系统输入，包括系统点击和拖动期间的键盘修饰键。共通层使用 `requireSystemInputApproval` 控制会话授权，校验参数并拒绝子任务请求系统输入，再调用提供方。未声明此能力的提供方拒绝该选项，不接收新增原生参数。
+声明 `systemInput: true` 的提供方对其声明的系统输入操作支持显式系统输入，包括系统点击和拖动期间的键盘修饰键。共通层使用 `requireSystemInputApproval` 控制会话授权，校验参数并拒绝子任务请求系统输入，再调用提供方。未声明此能力的提供方拒绝该选项，不接收新增原生参数。
 
 权限响应标识所属平台，并且只报告该平台能够观察到的状态。共享页面显示这些观察结果支持的控件。平台尚未确认时显示通用观察和输入项，不提供系统操作。原生提供方共用编译锁和编译进程清理逻辑。macOS 提供方在锁内等待编译完成，再读取签名应用的构建回执。
 
@@ -108,7 +108,7 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 
 每个 Agent 使用独立的原生输入连接，多个程序和回合可以复用这条连接。DSH 收到停止请求或模型报错时启动清理。原生释放尚未确认时，Agent 可以结束回合，`whenIdle()` 也可以返回。后续 CUA 调用等待清理结果。程序执行成功后，如果最终工具结果失败，CUA 立即清理这次调用所属的输入。原工具错误可以先返回，清理失败会另行报告。确认释放后，DSH 为模型记录释放提醒，并撤销仍在队列中的旧持有提醒。清理失败会通过 `agent/error` 单独报告，并禁用该任务后续的 CUA 操作。程序失败或取消、执行中的 MCP 请求收到取消、环境重置、连接关闭和提供方卸载，各自等待清理完成。
 
-[授权存储](src/permission-store.ts)复用 `storageDomain` 和配置的后端。默认 JSON 后端写入 `$DSH_HOME/storages/cua_permissions_<sha256>.json`，摘要对应 profile 的真实目录。每次授权检查在 profile 文件锁内打开并读取最新状态，随后关闭存储域；原生操作使用单独的应用锁。撤销会等待其他进程已获准执行的操作结束；撤销完成后，各进程都拒绝旧句柄。不同电脑或 PID 命名空间不能共享这把锁。
+[授权存储](src/permission-store.ts)复用 `storageDomain` 和配置的后端，按 profile 目录缓存域定义，并在同一微任务轮次内合并并发读取，使批量校验共享一次可线性化的文件锁读取。默认 JSON 后端写入 `$DSH_HOME/storages/cua_permissions_<sha256>.json`，摘要对应 profile 的真实目录。每次授权检查在 profile 文件锁内读取最新状态，随后关闭存储域；原生操作使用单独的应用锁。撤销会等待其他进程已获准执行的操作结束；撤销完成后，各进程都拒绝旧句柄。不同电脑或 PID 命名空间不能共享这把锁。
 
 旧 `allowedApps` 只在首次访问存储时导入，迁移后不再应用。确认权限页显示正确后，可以删除旧配置。授权、拒绝和允许再次询问均持久化，页面仍不显示仅对某个会话生效的许可。只有 profile 的权限存储支持持久化时，Host 才提供并接受“始终允许”。没有 profile 的独立组合只保留进程内决定；有 profile 但缺少域存储的组合会拒绝授权操作。
 
@@ -132,7 +132,7 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 
 [操作 schema](src/protocol.ts) 定义模型参数，以及 Host 补充的请求字段。[原生观察](src/native-observation.ts) 解析窗口回复的私有字段，更新坐标记录后返回公开结果。原生实现在执行时检查目标身份、窗口几何、资源上限和操作系统访问条件。授权存储独立于原生协议保存持久许可。
 
-对象门面（[src/api.ts](src/api.ts)）构建共享的 `CuaSurface`，并从它派生 `CuaApp` 和 `CuaWindow`。派生工厂注入作用域参数以及该作用域的辅助功能和键盘检查；共享基类不为仅属于应用的能力分支。在单个 API 实例内，门面按 `appHandle` 保存一份当前辅助功能快照，该句柄的所有应用对象和窗口对象共享它。选择对象不改变当前辅助功能快照。每次显式调用 `getAccessibilityTree()` 在分派前使上一份快照失效，元素操作使用最新快照 ID。只有 `CuaWindow` 可以截图或发送指针输入。
+对象门面（[src/api.ts](src/api.ts)）构建共享的 `CuaSurface`，并从它派生 `CuaApp` 和 `CuaWindow`。派生工厂注入作用域参数以及该作用域的辅助功能和键盘检查；共享基类不为仅属于应用的能力分支。在单个 API 实例内，门面按窗口与应用级分别保留独立的辅助功能快照及单元素辅助 ID。选择对象、截图和单元素查询不改变树快照。每次显式调用 `getAccessibilityTree()` 在分派前使对应范围的快照失效，元素操作自动解析匹配的快照 ID。只有 `CuaWindow` 可以截图或发送指针输入。
 
 提供方启动能力在安装时固定：平台、方法、应用级辅助功能、键盘作用域、浏览器支持和坐标空间。原生 `getCapabilities` RPC 只报告运行时权限和会话锁定状态；`installCua` 为模型可见结果合并两层。原生 RPC 仍是通用操作表示，而不是能力清单，因此 provider 指引说明其平台支持的动作。
 
@@ -183,7 +183,7 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 - `agentPreset` 选择一个 preset ID，不检测根注册表。ID 不匹配的自定义 PTC preset 会在外层 `run_code` 中获得 `tools.cua_run_code`。嵌套程序使用独立的 CUA 环境和 `standaloneRunCode` 上限，同时仍受外层程序的截止时间和取消约束。将 `agentPreset` 设为该自定义 ID，可在其中使用原始 `tools.cua`；只有匹配的 ID 获得原始形态。没有 preset 的 Host 挂载 PTC 根注册表时会得到同样的嵌套形态，在其中设置 `agentPreset: false`。
 - `cua_run_code` 状态仅保存在内存中，且独立于 PTC 状态。进程丢失、Agent 销毁或提供方卸载都会丢弃它；应用授权仍独立保存。
 - 持久变量不会在一组连续操作期间独占应用。其他 Agent 和用户可能改变其状态。指针移动和观察不恢复先前的鼠标位置；[连续交互](../../../.agents/notes/implemented/architecture/2026-10-13-cua-continuous-hover.zh.md)不分配跨调用所有权。
-- 元素 ID 是应用当前辅助功能快照中的不透明字符串。之后读取同一应用的任一窗口会替换当前快照，因此调用方必须使用最新树中的 ID；旧字符串可能被复用于另一个控件。截图或指针输入要求显式选择窗口。
+- 元素 ID 是对应窗口或应用当前辅助功能快照中的不透明字符串（或单元素查询返回的辅助 ID）。之后读取同一范围会替换该快照，因此调用方必须使用对应范围最新树中的 ID；旧字符串可能被复用于另一个控件。截图或指针输入要求显式选择窗口。
 
 -----
 

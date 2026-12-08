@@ -72,10 +72,10 @@ it.each(rejectedRequests)('rejects $reason at operation admission', ({ request }
 it.each([
   { method: 'click', params: { appHandle: 'app', windowId: '1', x: 1, y: 2 } },
   { method: 'drag', params: { appHandle: 'app', windowId: '1', fromX: 1, fromY: 2, toX: 3, toY: 4 } },
-])('admits shared pointer modifiers for $method and rejects keyboard-only aliases', ({ method, params }) => {
+])('admits shared pointer modifiers including cmd for $method and rejects unknown names', ({ method, params }) => {
   const request = (modifiers: string[]) => ({ method, params: { ...params, modifiers } })
-  expect(Request.parse(request(['ctrl', 'alt', 'win']))).toEqual(request(['ctrl', 'alt', 'win']))
-  for (const name of ['cmd', 'unknown']) expect(Request.safeParse(request([name])).success).toBe(false)
+  expect(Request.parse(request(['ctrl', 'alt', 'win', 'cmd']))).toEqual(request(['ctrl', 'alt', 'win', 'cmd']))
+  for (const name of ['super', 'unknown']) expect(Request.safeParse(request([name])).success).toBe(false)
 })
 
 it('admits arbitrary provider-defined pressKey modifier names', () => {
@@ -104,7 +104,7 @@ it.each([true, false])('admits the system button option only for capable provide
 })
 
 it.each([
-  { mouseButton: undefined }, { mouseButton: 'back' },
+  { mouseButton: undefined }, { mouseButton: 'side' },
   { direction: undefined }, { direction: 'press' },
   { appHandle: undefined }, { windowId: undefined },
   { x: 1 }, { y: 2 }, { relative: true }, { elementId: '0' }, { snapshotId: 'snapshot' },
@@ -330,7 +330,11 @@ it.each([
   { method: 'mouseMove', params: { appHandle: 'a', windowId: '1', x: 2, y: 3 } },
   { method: 'toggleMouse', params: { appHandle: 'a', windowId: '1', mouseButton: 'left', direction: 'down' } },
   { method: 'click', params: { appHandle: 'a', windowId: '1', x: 2, y: 3, modifiers: ['shift'] } },
+  { method: 'scroll', params: { appHandle: 'a', windowId: '1', x: 2, y: 3, deltaLinesX: 0, deltaLinesY: 1 } },
   { method: 'drag', params: { appHandle: 'a', windowId: '1', fromX: 2, fromY: 3, toX: 4, toY: 5 } },
+  { method: 'gesture', params: { appHandle: 'a', windowId: '1', x: 2, y: 3, kind: 'magnify', magnification: 0.5 } },
+  { method: 'typeText', params: { appHandle: 'a', text: 'text' } },
+  { method: 'paste', params: { appHandle: 'a', text: 'text' } },
   { method: 'pressKey', params: { appHandle: 'a', key: 's', modifiers: ['command'] } },
   { method: 'sendKeyEvent', params: { appHandle: 'a', key: 'shift', direction: 'down' } },
 ])('selects system input for $method only on a supporting provider', ({ method, params }) => {
@@ -343,10 +347,9 @@ it.each([
 })
 
 it.each([
-  { method: 'typeText', params: { appHandle: 'a', text: 'text' } },
-  { method: 'paste', params: { appHandle: 'a', text: 'text' } },
-  { method: 'scroll', params: { appHandle: 'a', windowId: '1', x: 2, y: 3, deltaLinesX: 0, deltaLinesY: 1 } },
   { method: 'invoke', params: { appHandle: 'a', snapshotId: 'snapshot', elementId: 'button' } },
+  { method: 'setValue', params: { appHandle: 'a', snapshotId: 'snapshot', elementId: 'field', value: 'v' } },
+  { method: 'selectText', params: { appHandle: 'a', snapshotId: 'snapshot', elementId: 'field', text: 'a' } },
 ])('keeps the input route fixed for $method', ({ method, params }) => {
   expect(SystemInputRequest.safeParse({ method, params: { ...params, useSystemInput: true } }).success).toBe(false)
 })

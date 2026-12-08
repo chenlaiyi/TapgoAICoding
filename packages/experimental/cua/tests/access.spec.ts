@@ -606,3 +606,21 @@ it.each([new NativeError('SETTINGS_UNAVAILABLE', '请手动打开系统设置'),
     await expect(f.ctx.cuaAccess.openSettings('accessibility', 'en')).rejects.toBe(failure)
   },
 )
+
+it('restarts the helper through control, disposes the control connection, and runs cleanup even on error', async () => {
+  const f = await setup()
+  await f.ctx.cuaAccess.systemStatus()
+  const first = native.instances.at(-1)!
+  first.request.mockResolvedValueOnce({ restarted: true })
+  await expect(f.ctx.cuaAccess.restartHelper()).resolves.toBeUndefined()
+  expect(first.request).toHaveBeenCalledWith('restartHelper', {}, expect.any(AbortSignal))
+  expect(first.dispose).toHaveBeenCalledOnce()
+
+  // Subsequent status creates a fresh control client; failed restartHelper still disposes it.
+  await f.ctx.cuaAccess.systemStatus()
+  const second = native.instances.at(-1)!
+  expect(second).not.toBe(first)
+  second.request.mockRejectedValueOnce(new NativeError('NATIVE_EXIT', 'helper exited'))
+  await expect(f.ctx.cuaAccess.restartHelper()).rejects.toThrow('helper exited')
+  expect(second.dispose).toHaveBeenCalledOnce()
+})

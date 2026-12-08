@@ -75,7 +75,7 @@ export class ApplicationAccess {
    * @returns Current saved grants and refused applications for the permission page.
    */
   async status(): Promise<CuaApplicationState> {
-    return this.options.store.withState(this.lifetime.signal, ({ state }) => {
+    return this.options.store.readState(this.lifetime.signal, (state) => {
       const allowedApps: CuaApplicationGrant[] = [], blockedApps: CuaApplicationGrant[] = []
       const seen = new Set<CuaApplicationId>()
       for (const key of Object.keys(state.applications)) {
@@ -331,7 +331,7 @@ export class ApplicationAccess {
     if (selected.lifetime.signal.aborted) throw new NativeError('APP_ACCESS_REVOKED', 'Application access was revoked; stop using this application')
     const lifetime = AbortSignal.any([signal, this.lifetime.signal, selected.lifetime.signal])
     const requireAccess = async () => {
-      const permitted = await this.options.store.withState(lifetime, ({ state: permissions }) =>
+      const permitted = await this.options.store.readState(lifetime, permissions =>
         this.permitted(selected, permissions.applications[selected.identity.id]))
       if (!permitted) {
         this.invalidate(selected.identity.id, state.agent)

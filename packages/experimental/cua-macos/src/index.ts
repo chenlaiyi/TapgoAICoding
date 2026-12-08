@@ -18,9 +18,10 @@ export { GUIDANCE } from './guidance.ts'
 const CAPABILITIES: CuaStartupCapabilities = {
   platform: 'macos', systemInput: true,
   methods: [
-    'activate', 'click', 'drag', 'findApps', 'getActionSchema', 'getApp', 'getCapabilities', 'getState', 'invoke', 'launchApp',
+    'activate', 'batch', 'click', 'drag', 'findApps', 'gesture', 'getActionSchema', 'getApp', 'getCapabilities',
+    'getClipboard', 'getDisplays', 'getElementAtPoint', 'getFocusedElement', 'getState', 'invoke', 'launchApp',
     'listActions', 'listApps', 'listWindows', 'mouseMove', 'paste', 'performAction', 'pressKey', 'screenshot', 'scroll',
-    'selectText', 'sendKeyEvent', 'setValue', 'show', 'toggleMouse', 'typeText',
+    'selectText', 'sendKeyEvent', 'setClipboard', 'setValue', 'show', 'toggleMouse', 'typeText', 'waitFor',
   ],
   appLevelAccessibility: true,
   keyboard: ['app'],
@@ -90,7 +91,7 @@ export const Config = Schema.object({
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const createChannel: NativeChannelFactory = (owner, native) => createSharedNativeChannel(owner, native, config)
   const backend = { createChannel, ...config.recentActivityWindowMs === 'off' ? {} : { windowRead: watchWindowActivity(ctx) },
-    heldInputState: true,
+    heldInputState: true, omitStateElements: true, nativeScreenshotScale: true,
     getGuidance: (kind: 'raw' | 'standalone', systemInput: boolean) => macosGuidance(kind, config.recentActivityWindowMs !== 'off', systemInput, config.inputGap), capabilities: CAPABILITIES,
     acceptsPidSelector: true, permissionParameters: createPermissionParameters(config.permissionPollIntervalMs) }
   if (config.helperPath !== undefined) {

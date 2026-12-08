@@ -17,6 +17,9 @@ import Foundation
         event.flags = flags ?? CGEventSource.flagsState(.combinedSessionState)
         event.setIntegerValueField(.mouseEventNumber, value: group)
         event.setIntegerValueField(.mouseEventClickState, value: type == .mouseMoved ? 0 : clickState)
+        if type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged {
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
+        }
         return event
     }
 
@@ -38,7 +41,10 @@ import Foundation
         try WindowPointerInput.validate(point, in: route)
         try WindowPointerInput.validateWindow(route)
         let screen = WindowPointerInput.screenPoint(point, in: route)
-        try WindowPointerInput.checkSystemHit(route, at: screen, gesture: .target)
+        let draggingAcrossWindows = held.hasSystemPointerHold(connection: owner.connection)
+        try WindowPointerInput.checkSystemHit(route, at: screen, gesture: .target,
+                                              allowedRoutes: draggingAcrossWindows ? [route] : [],
+                                              tolerateDragPreview: draggingAcrossWindows)
         try held.moveSystem(owner: owner, route: route, screen: screen, checkCancellation: checkCancellation)
         try checkCancellation()
     }

@@ -205,6 +205,10 @@ export interface CuaBackend {
   acceptsPidSelector?: boolean
   /** Opt in to connection-scoped getHeldInputs and releaseHeldInputs; omission preserves the provider's existing protocol. */
   heldInputState?: boolean
+  /** Send includeElements=false on getState to skip unused structured element serialization over JSONL. */
+  omitStateElements?: boolean
+  /** Send maxLongEdge on uncropped screenshots when a configured screenshot target is active. */
+  nativeScreenshotScale?: boolean
   /** Registers a window read. The returned receipt handler sees the native reply only after Host decoding succeeds. */
   windowRead?: (read: CuaWindowRead) => (reply: JsonValue) => void
   /**
@@ -215,6 +219,63 @@ export interface CuaBackend {
    * @returns Parameters accepted by the provider's native implementation.
    */
   permissionParameters: (method: 'requestPermission' | 'openPermissionSettings', permission: CuaSystemPermission, locale: string) => Record<string, JsonValue>
+}
+
+const MEDIA_KEYS = new Set([
+  'volume_up', 'volumeup', 'volume_down', 'volumedown', 'mute', 'volume_mute',
+  'brightness_up', 'brightnessup', 'brightness_down', 'brightnessdown',
+  'play_pause', 'playpause', 'media_play_pause', 'next_track', 'nexttrack', 'media_next',
+  'prev_track', 'prevtrack', 'previous_track', 'media_prev',
+])
+
+function requestUsesSystemInput(request: CuaOperation): boolean {
+  if ('useSystemInput' in request.params && request.params.useSystemInput === true) return true
+  if (request.method === 'drag' && (request.params.targetWindowId !== undefined || request.params.targetAppHandle !== undefined)) return true
+  if (request.method === 'pressKey' && MEDIA_KEYS.has(request.params.key.toLowerCase())) return true
+  if (request.method === 'batch') {
+    return request.params.steps.some(step =>
+      ('useSystemInput' in step && step.useSystemInput === true)
+      || (step.op === 'pressKey' && MEDIA_KEYS.has(step.key.toLowerCase())))
+  }
+  return false
+}
+
+function buildNativeParams(
+  request: CuaOperation,
+  params: Record<string, JsonValue>,
+  config: CuaConfig,
+  backend: CuaBackend,
+): Record<string, JsonValue> {
+  switch (request.method) {
+    case 'findApps':
+      return { ...params, maxAppMatches: config.maxAppMatches }
+    case 'paste':
+      return {
+        ...params, maxClipboardBytes: config.maxClipboardBytes, pasteReadTimeoutMs: config.pasteReadTimeoutMs,
+        maxElements: config.maxElements, maxDepth: config.maxDepth,
+      }
+    case 'getClipboard':
+    case 'setClipboard':
+      return { ...params, maxClipboardBytes: config.maxClipboardBytes }
+    case 'getState':
+      return {
+        maxElements: config.maxElements, maxDepth: config.maxDepth,
+        ...backend.omitStateElements ? { includeElements: false } : {},
+        ...params,
+      }
+    case 'drag':
+      return { durationMs: config.dragDurationMs, steps: config.dragSteps, ...params }
+    case 'screenshot': {
+      const longEdge = config.screenshotTarget?.longEdge
+      const canScale = backend.nativeScreenshotScale && request.params.rect === undefined
+      if (canScale && longEdge !== undefined && longEdge >= 64 && longEdge <= 8192) {
+        return { ...params, maxLongEdge: longEdge }
+      }
+      return params
+    }
+    default:
+      return params
+  }
 }
 
 /**
@@ -233,6 +294,7 @@ export function installCua(ctx: Context, config: CuaConfig, backend: CuaBackend)
     maxRequestBytes: config.maxRequestBytes, maxResponseBytes: config.maxResponseBytes, graceMs: config.graceMs,
     textEventIntervalMs: config.textEventIntervalMs, maxClickHoldMs: config.maxClickHoldMs,
   }
+  const activeClosers = new Set<() => Promise<void>>()
   const access = installCuaAccess(ctx, {
     systemInputBlocked: backend.capabilities.systemInput ? blocked : undefined,
     systemInputEntry: config.blockSystemInput === undefined ? preference?.entry ?? ctx.fiber.entry
@@ -240,6 +302,9 @@ export function installCua(ctx: Context, config: CuaConfig, backend: CuaBackend)
     native, createChannel: backend.createChannel,
     permissionParameters: backend.permissionParameters,
     store: new CuaPermissionStore(ctx, config.allowedApps.map(grant => ({ ...grant, id: grant.id as CuaApplicationId })), config.timeoutMs),
+    onRestartHelper: async () => {
+      await Promise.allSettled([...activeClosers].map(close => close()))
+    },
   })
   ctx.effect(function* () {
     yield ctx.computerUse.register(brandString<ComputerUseProviderName>('dsh-cua'))
@@ -251,18 +316,18 @@ export function installCua(ctx: Context, config: CuaConfig, backend: CuaBackend)
     }
     if (preference && config.blockSystemInput === undefined && backend.capabilities.systemInput) {
       const runtime = ctx.plugin((scope: Context, inputBlocked: boolean) => {
-        installCuaRuntime(scope, config, backend, native, access, !inputBlocked)
+        installCuaRuntime(scope, config, backend, native, access, !inputBlocked, activeClosers)
       }, blocked())
       yield runtime.dispose
       yield preference.onChange(() => { void runtime.update(blocked(), true) })
     } else {
-      yield installCuaRuntime(ctx, config, backend, native, access, backend.capabilities.systemInput === true && !blocked())
+      yield installCuaRuntime(ctx, config, backend, native, access, backend.capabilities.systemInput === true && !blocked(), activeClosers)
     }
   }, 'dsh-cua.provider')
 }
 
 function installCuaRuntime(ctx: Context, config: CuaConfig, backend: CuaBackend, native: NativeClientConfig,
-  access: ReturnType<typeof installCuaAccess>, systemInput: boolean): () => void | Promise<void> {
+  access: ReturnType<typeof installCuaAccess>, systemInput: boolean, activeClosers: Set<() => Promise<void>>): () => void | Promise<void> {
   const heldInputs = backend.heldInputState ? new CuaHeldInputs(ctx) : undefined
   const systemInputControl = systemInput ? new SystemInputControl(ctx, config.requireSystemInputApproval) : undefined
   const requestSchema = systemInput ? SystemInputRequest : Request
@@ -309,6 +374,17 @@ function installCuaRuntime(ctx: Context, config: CuaConfig, backend: CuaBackend,
     return owner
   }
   return ctx.effect(function* () {
+    const closeAllClients = async (): Promise<void> => {
+      const active = [...clients.values()]
+      clients.clear()
+      for (const [agent, owner] of ownerCleanups) {
+        access.forget(agent)
+        owner.coordinates = new CuaCoordinates()
+      }
+      await Promise.allSettled(active.map(client => client.dispose()))
+    }
+    activeClosers.add(closeAllClients)
+    yield () => { activeClosers.delete(closeAllClients) }
     if (heldInputs) yield* heldInputs.install()
     yield async () => {
       lifetime.abort()
@@ -334,15 +410,7 @@ function installCuaRuntime(ctx: Context, config: CuaConfig, backend: CuaBackend,
         const owner = await heldInputs.ready(agent)
         owner.track(client, ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq !== null)
       }
-      const nativeParams = method === 'findApps'
-        ? { ...params, maxAppMatches: config.maxAppMatches }
-        : method === 'paste'
-          ? { ...params, maxClipboardBytes: config.maxClipboardBytes, pasteReadTimeoutMs: config.pasteReadTimeoutMs,
-            maxElements: config.maxElements, maxDepth: config.maxDepth }
-          : method === 'getState'
-            ? { maxElements: config.maxElements, maxDepth: config.maxDepth, ...params }
-            : method === 'drag' ? { ...params, durationMs: config.dragDurationMs, steps: config.dragSteps }
-              : params
+      const nativeParams = buildNativeParams(request, params, config, backend)
       const requestNative = () => client.request(method, nativeParams, signal, execution.callId)
       const confirmRead = (request.method === 'getState' || request.method === 'screenshot') && request.params.windowId
         ? backend.windowRead?.({ agent, client, access, appHandle: request.params.appHandle as CuaAppHandle,
@@ -378,12 +446,16 @@ function installCuaRuntime(ctx: Context, config: CuaConfig, backend: CuaBackend,
           attachment = await stage('image storage', () => attachments.saveImage({ data: image.data, mediaType: image.mediaType }))
           signal.throwIfAborted()
         }
-        execution.coordinates.screenshot(parsedParams.appHandle as CuaAppHandle, screenshot.windowId, screenshot.bounds, image)
+        // Region zoom screenshots must never corrupt the full-window coordinate mapping.
+        if (parsedParams.rect === undefined) {
+          execution.coordinates.screenshot(parsedParams.appHandle as CuaAppHandle, screenshot.windowId, screenshot.bounds, image)
+        }
         confirmRead?.(reply)
         return { ...screenshot, mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64'),
           pixelWidth: image.width, pixelHeight: image.height, coordinateSpace: 'screenshot-pixels', attachment }
       }
-      const result = method === 'paste'
+      const usesClipboard = method === 'paste' || method === 'getClipboard' || method === 'setClipboard'
+      const result = usesClipboard
         ? await withFileLock(join(tmpdir(), 'dsh-cua-system-clipboard'), requestNative, { waitMs: config.timeoutMs, signal })
         : await requestNative()
       if (method === 'getApp') {
@@ -468,8 +540,12 @@ function installCuaRuntime(ctx: Context, config: CuaConfig, backend: CuaBackend,
             owner.coordinates = new CuaCoordinates()
           }
           const nativeClient = client
+          const needsSystemInput = requestUsesSystemInput(request)
+          if (needsSystemInput && !systemInput) {
+            throw new NativeError('SYSTEM_INPUT_BLOCKED', 'Explicit system input is disabled in this profile')
+          }
           const route = heldInputs && request.method === 'toggleMouse' && request.params.direction === 'up'
-            ? undefined : systemInputControl?.resolve(agent, 'useSystemInput' in request.params && request.params.useSystemInput === true)
+            ? undefined : systemInputControl?.resolve(agent, needsSystemInput)
           if (route?.prepare) owner.coordinates.parameters(request)
           const dispatch = async (signal: AbortSignal) => {
             const scoped = { ...execution, agent, signal, nativeClient, coordinates: owner.coordinates }
@@ -477,9 +553,19 @@ function installCuaRuntime(ctx: Context, config: CuaConfig, backend: CuaBackend,
             signal.throwIfAborted()
             return result
           }
-          return 'appHandle' in request.params
-            ? access.run(nativeClient, request.params.appHandle as CuaAppHandle, signal, dispatch, route?.prepare)
-            : dispatch(signal)
+          if (!('appHandle' in request.params)) return dispatch(signal)
+          const primaryHandle = request.params.appHandle as CuaAppHandle
+          const secondaryHandle = request.method === 'drag' && request.params.targetAppHandle !== undefined
+            && request.params.targetAppHandle !== primaryHandle
+            ? request.params.targetAppHandle as CuaAppHandle
+            : undefined
+          if (secondaryHandle === undefined) {
+            return access.run(nativeClient, primaryHandle, signal, dispatch, route?.prepare)
+          }
+          // Order cross-application locks consistently to avoid deadlock between concurrent cross-app drags.
+          const [first, second] = primaryHandle < secondaryHandle ? [primaryHandle, secondaryHandle] : [secondaryHandle, primaryHandle]
+          return access.run(nativeClient, first, signal,
+            outerSignal => access.run(nativeClient, second, outerSignal, dispatch), route?.prepare)
         })()
         pending.set(operation, agent)
         try {

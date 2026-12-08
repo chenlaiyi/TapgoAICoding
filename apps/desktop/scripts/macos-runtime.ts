@@ -8,7 +8,12 @@ import { inventoryDesktopRuntime } from '../src/runtime-tree.ts'
 import type { MacOSSigningEnvironment } from './desktop-release-environment.mjs'
 import { cachedMacOSSignature, pruneMacOSSignatureCache } from './macos-signature-cache.ts'
 import { macOSCachePolicy } from './macos-cache-policy.ts'
-import { signMacOSRuntimeCode, verifyMacOSNotarizedApplication, verifyMacOSRuntimeCode } from './verify-macos-signature.mjs'
+import {
+  signMacOSRuntimeCode,
+  verifyMacOSNotarizedApplication,
+  verifyMacOSRuntimeCode,
+  verifyMacOSSignature,
+} from './verify-macos-signature.mjs'
 import { skipTapgoNotarization } from './desktop-release-environment.mjs'
 
 const MACH_O_MAGICS = new Set(['cafebabe', 'cafebabf', 'cefaedfe', 'cffaedfe', 'feedface', 'feedfacf', 'bebafeca', 'bfbafeca'])
@@ -40,10 +45,10 @@ async function primaryRuntimeFiles(root: string): Promise<string[]> {
 }
 
 /**
- * Sign and verify every materialized Mach-O file, awaiting all signers on failure. Files inside the notarized Computer
- * Use helper bundles are not re-signed, because signing them breaks the bundle seal and changes the identity macOS
- * grants permissions to; each such bundle's deep signature, release identity, stapled ticket, and Gatekeeper
- * acceptance are verified before any file is signed.
+ * Sign and verify every materialized Mach-O file, awaiting all signers on failure. Files inside Computer Use helper
+ * bundles are not re-signed, because signing them breaks the bundle seal and changes the identity macOS grants
+ * permissions to; each bundle is verified for its deep signature and release identity (plus stapled ticket and
+ * Gatekeeper acceptance unless Tapgo non-notarized signing is active) before any file is signed.
  * @param root - Self-contained production runtime.
  * @param appId - Release application identifier.
  * @param expected - Required signing identity.
@@ -65,9 +70,12 @@ export async function signMacOSRuntime(
     if (bundle !== undefined) bundles.add(bundle)
     else if (MACH_O_MAGICS.has(magic(join(root, path)))) files.push(path)
   }
-  for (const bundle of [...bundles].sort()) verifyMacOSNotarizedApplication(join(root, bundle), expected)
-  const policy = cacheDirectory === undefined ? undefined : macOSCachePolicy(process.env.DSH_DESKTOP_MACOS_SIGNING_PROBE ?? '')
   const legacyTapgoSigning = skipTapgoNotarization(process.env)
+  for (const bundle of [...bundles].sort()) {
+    if (legacyTapgoSigning) verifyMacOSSignature(join(root, bundle), expected, true)
+    else verifyMacOSNotarizedApplication(join(root, bundle), expected)
+  }
+  const policy = cacheDirectory === undefined ? undefined : macOSCachePolicy(process.env.DSH_DESKTOP_MACOS_SIGNING_PROBE ?? '')
   let hits = 0
   let misses = 0
   let next = 0

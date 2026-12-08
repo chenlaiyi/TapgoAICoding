@@ -92,6 +92,18 @@ export const en: Dictionary = {
   'action.getAppStateChanges': 'Read app changes',
   'action.placeCursorBefore': 'Place cursor before',
   'action.placeCursorAfter': 'Place cursor after',
+  'action.getDisplays': 'List displays',
+  'action.getFocusedElement': 'Read focused element',
+  'action.getElementAtPoint': 'Inspect element at point',
+  'action.waitFor': 'Wait for UI event',
+  'action.getClipboard': 'Read clipboard',
+  'action.setClipboard': 'Write clipboard',
+  'action.gesture': 'Perform trackpad gesture',
+  'action.batch': 'Run action batch',
+  'action.tripleClick': 'Triple-click',
+  'action.tripleClickAndHold': 'Triple-click and hold',
+  'action.backClick': 'Click back button',
+  'action.forwardClick': 'Click forward button',
 }
 
 /** Chinese action-row dictionary. */
@@ -165,6 +177,18 @@ export const zh: Dictionary = {
   'action.getAppStateChanges': '读取应用变化',
   'action.placeCursorBefore': '将光标移到文本前',
   'action.placeCursorAfter': '将光标移到文本后',
+  'action.getDisplays': '列出显示器',
+  'action.getFocusedElement': '读取焦点元素',
+  'action.getElementAtPoint': '检查坐标处元素',
+  'action.waitFor': '等待界面事件',
+  'action.getClipboard': '读取剪贴板',
+  'action.setClipboard': '写入剪贴板',
+  'action.gesture': '执行触控板手势',
+  'action.batch': '批量执行操作',
+  'action.tripleClick': '三击',
+  'action.tripleClickAndHold': '三击并按住',
+  'action.backClick': '点击后退键',
+  'action.forwardClick': '点击前进键',
 }
 
 /** Japanese action-row dictionary. */
@@ -238,6 +262,18 @@ export const ja: Dictionary = {
   'action.getAppStateChanges': 'アプリの変更を読み取り',
   'action.placeCursorBefore': 'テキストの前にカーソルを置く',
   'action.placeCursorAfter': 'テキストの後にカーソルを置く',
+  'action.getDisplays': 'ディスプレイを一覧表示',
+  'action.getFocusedElement': 'フォーカス中の要素を読み取り',
+  'action.getElementAtPoint': '座標の要素を検査',
+  'action.waitFor': 'UIイベントを待機',
+  'action.getClipboard': 'クリップボードを読み取り',
+  'action.setClipboard': 'クリップボードに書き込み',
+  'action.gesture': 'トラックパッドジェスチャを実行',
+  'action.batch': '操作バッチを実行',
+  'action.tripleClick': 'トリプルクリック',
+  'action.tripleClickAndHold': 'トリプルクリックして長押し',
+  'action.backClick': '戻るボタンをクリック',
+  'action.forwardClick': '進むボタンをクリック',
 }
 
 /** Spanish action-row dictionary. */
@@ -311,6 +347,18 @@ export const es: Dictionary = {
   'action.getAppStateChanges': 'Leer los cambios de la aplicación',
   'action.placeCursorBefore': 'Colocar el cursor antes',
   'action.placeCursorAfter': 'Colocar el cursor después',
+  'action.getDisplays': 'Listar pantallas',
+  'action.getFocusedElement': 'Leer elemento enfocado',
+  'action.getElementAtPoint': 'Inspeccionar elemento en el punto',
+  'action.waitFor': 'Esperar evento de interfaz',
+  'action.getClipboard': 'Leer portapapeles',
+  'action.setClipboard': 'Escribir en el portapapeles',
+  'action.gesture': 'Realizar gesto de panel táctil',
+  'action.batch': 'Ejecutar lote de acciones',
+  'action.tripleClick': 'Hacer triple clic',
+  'action.tripleClickAndHold': 'Hacer triple clic y mantener',
+  'action.backClick': 'Hacer clic en el botón atrás',
+  'action.forwardClick': 'Hacer clic en el botón adelante',
 }
 
 /** French action-row dictionary. */
@@ -384,6 +432,18 @@ export const fr: Dictionary = {
   'action.getAppStateChanges': "Lire les modifications de l'application",
   'action.placeCursorBefore': 'Placer le curseur avant',
   'action.placeCursorAfter': 'Placer le curseur après',
+  'action.getDisplays': 'Répertorier les écrans',
+  'action.getFocusedElement': "Lire l'élément actif",
+  'action.getElementAtPoint': "Inspecter l'élément au point",
+  'action.waitFor': "Attendre un événement d'interface",
+  'action.getClipboard': 'Lire le presse-papiers',
+  'action.setClipboard': 'Écrire dans le presse-papiers',
+  'action.gesture': 'Effectuer un geste de trackpad',
+  'action.batch': "Exécuter un lot d'actions",
+  'action.tripleClick': 'Triple-cliquer',
+  'action.tripleClickAndHold': 'Triple-cliquer et maintenir',
+  'action.backClick': 'Cliquer sur le bouton retour',
+  'action.forwardClick': 'Cliquer sur le bouton suivant',
 }
 
 /** German action-row dictionary. */
@@ -457,6 +517,18 @@ export const de: Dictionary = {
   'action.getAppStateChanges': 'Anwendungsänderungen lesen',
   'action.placeCursorBefore': 'Cursor davor setzen',
   'action.placeCursorAfter': 'Cursor dahinter setzen',
+  'action.getDisplays': 'Bildschirme auflisten',
+  'action.getFocusedElement': 'Fokussiertes Element lesen',
+  'action.getElementAtPoint': 'Element am Punkt prüfen',
+  'action.waitFor': 'Auf UI-Ereignis warten',
+  'action.getClipboard': 'Zwischenablage lesen',
+  'action.setClipboard': 'Zwischenablage schreiben',
+  'action.gesture': 'Trackpad-Geste ausführen',
+  'action.batch': 'Aktionsstapel ausführen',
+  'action.tripleClick': 'Dreifachklicken',
+  'action.tripleClickAndHold': 'Dreifachklicken und halten',
+  'action.backClick': 'Zurück-Taste klicken',
+  'action.forwardClick': 'Vorwärts-Taste klicken',
 }
 
 /** Russian action-row dictionary. */
@@ -530,6 +602,18 @@ export const ru: Dictionary = {
   'action.getAppStateChanges': 'Прочитать изменения приложения',
   'action.placeCursorBefore': 'Поставить курсор перед',
   'action.placeCursorAfter': 'Поставить курсор после',
+  'action.getDisplays': 'Получить список экранов',
+  'action.getFocusedElement': 'Прочитать элемент в фокусе',
+  'action.getElementAtPoint': 'Проверить элемент в точке',
+  'action.waitFor': 'Ожидать событие интерфейса',
+  'action.getClipboard': 'Прочитать буфер обмена',
+  'action.setClipboard': 'Записать в буфер обмена',
+  'action.gesture': 'Выполнить жест трекпада',
+  'action.batch': 'Выполнить пакет действий',
+  'action.tripleClick': 'Трижды щёлкнуть',
+  'action.tripleClickAndHold': 'Трижды щёлкнуть и удерживать',
+  'action.backClick': 'Нажать кнопку назад',
+  'action.forwardClick': 'Нажать кнопку вперёд',
 }
 
 /** Portuguese action-row dictionary. */
@@ -603,4 +687,16 @@ export const pt: Dictionary = {
   'action.getAppStateChanges': 'Ler alterações do aplicativo',
   'action.placeCursorBefore': 'Posicionar cursor antes',
   'action.placeCursorAfter': 'Posicionar cursor depois',
+  'action.getDisplays': 'Listar monitores',
+  'action.getFocusedElement': 'Ler elemento em foco',
+  'action.getElementAtPoint': 'Inspecionar elemento no ponto',
+  'action.waitFor': 'Aguardar evento da interface',
+  'action.getClipboard': 'Ler área de transferência',
+  'action.setClipboard': 'Escrever na área de transferência',
+  'action.gesture': 'Executar gesto no trackpad',
+  'action.batch': 'Executar lote de ações',
+  'action.tripleClick': 'Clicar três vezes',
+  'action.tripleClickAndHold': 'Clicar três vezes e manter pressionado',
+  'action.backClick': 'Clicar no botão voltar',
+  'action.forwardClick': 'Clicar no botão avançar',
 }

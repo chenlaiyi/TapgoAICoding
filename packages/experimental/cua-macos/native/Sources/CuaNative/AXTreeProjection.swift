@@ -7,9 +7,47 @@ struct AXReadNode {
     let children: AXObservedChildren
 }
 
+struct AXTreeFilter: Equatable {
+    let interactiveOnly: Bool
+    let query: String?
+    let roles: Set<String>?
+
+    static let none = AXTreeFilter(interactiveOnly: false, query: nil, roles: nil)
+    var isActive: Bool { interactiveOnly || (query?.isEmpty == false) || (roles?.isEmpty == false) }
+
+    func matches(_ node: AXTextNode) -> Bool {
+        if interactiveOnly && !node.addressable { return false }
+        if let roles, !roles.isEmpty {
+            let short = node.role.hasPrefix("AX") ? String(node.role.dropFirst(2)) : node.role
+            guard roles.contains(node.role) || roles.contains(short) else { return false }
+        }
+        if let query, !query.isEmpty {
+            let fields = [node.title, node.value, node.description, node.placeholder, node.help, node.identifier, node.url, node.role, node.subrole]
+            guard fields.contains(where: { $0?.localizedCaseInsensitiveContains(query) == true }) else { return false }
+        }
+        return true
+    }
+}
+
 enum AXTreeProjection {
+    static func elementJSON(index: Int, node: AXTextNode) -> JSONValue {
+        let frame: JSONValue = node.bounds.map { .array([.number($0.x), .number($0.y), .number($0.width), .number($0.height)]) } ?? .null
+        return .object([
+            "elementId": .string(String(index)), "role": .string(node.role), "title": node.title.map(JSONValue.string) ?? .null,
+            "value": node.value.map(JSONValue.string) ?? .null, "description": node.description.map(JSONValue.string) ?? .null,
+            "identifier": node.identifier.map(JSONValue.string) ?? .null, "bounds": frame,
+            "actions": .array(node.actions.map(JSONValue.string)), "enabled": node.enabled.map(JSONValue.bool) ?? .null,
+            "valueWritable": node.valueWritable.map(JSONValue.bool) ?? .null, "selectionWritable": node.selectionWritable.map(JSONValue.bool) ?? .null,
+            "selected": node.selected.map(JSONValue.bool) ?? .null,
+            "selectedText": node.selectedText.map(JSONValue.string) ?? .null,
+            "selectedRange": node.selectedRange.map { .array([.number(Double($0.location)), .number(Double($0.length))]) } ?? .null,
+        ])
+    }
+
     static func project(roots: AXObservedChildren, focusedWindowID: UInt32?, windowScoped: Bool,
                         maxElements: Int, maxDepth: Int, includeMenus: Bool, details: Bool, numbered: Bool = false,
+                        includeElements: Bool = true, maxValueChars: Int? = nil, filter: AXTreeFilter = .none,
+                        subtreeRootLabel: String? = nil,
                         checkCancellation: () throws -> Void, read: (AXUIElement) throws -> AXReadNode) throws -> AXProjection {
         var visited: [CFHashCode: [AXUIElement]] = [:]
         var count = 0
@@ -17,7 +55,12 @@ enum AXTreeProjection {
         var depthLimitReached = false
         var menusCollapsed = false
         var hasUnreadableElements = roots.hasUnreadableElements
-        var lines = ["AX scope=\(windowScoped ? "window" : "application") offsets=UTF-16\(details ? " bounds=global-points" : "")"]
+        var incompleteParents = Set<AXUIElement>()
+        var rootIncomplete = roots.hasUnreadableElements
+        var header = "AX scope=\(windowScoped ? "window" : "application") offsets=UTF-16\(details ? " bounds=global-points" : "")"
+        if let subtreeRootLabel { header += " root=\(subtreeRootLabel)" }
+        if filter.interactiveOnly { header += " filter=interactive" }
+        var lines = [header]
         if roots.parentIncomplete {
             lines.append(windowScoped ? AXTextFormatter.incompleteDiscovery : AXTextFormatter.unreadableChildLine(level: 0, positioned: false))
         }
@@ -25,6 +68,9 @@ enum AXTreeProjection {
         var elements: [JSONValue] = []
         var indexed: [Int: AXUIElement] = [:]
         var pending = roots.entries.reversed().map { (element: $0, level: 0, depth: 0, parent: Optional<AXUIElement>.none) }
+        func markIncomplete(_ parent: AXUIElement?) {
+            if let parent { incompleteParents.insert(parent) } else { rootIncomplete = true }
+        }
         while let (entry, level, depth, parent) = pending.popLast() {
             try checkCancellation()
             let hash = entry.map { CFHash($0) }
@@ -34,6 +80,7 @@ enum AXTreeProjection {
             count += 1
             guard let element = entry, let hash else {
                 hasUnreadableElements = true
+                markIncomplete(parent)
                 lines.append(AXTextFormatter.unreadableChildLine(level: level, positioned: true))
                 continue
             }
@@ -42,51 +89,47 @@ enum AXTreeProjection {
             do { observation = try read(element) }
             catch let failure as NativeFailure where failure.accessibilityError == AXError.invalidUIElement.rawValue {
                 hasUnreadableElements = true
+                markIncomplete(parent)
                 lines.append(AXTextFormatter.unreadableChildLine(level: level, positioned: true))
                 continue
             }
             var node = observation.text
-            let transparent = node.omitted
+            let transparent = node.omitted || (filter.isActive && !filter.matches(node))
             if !transparent {
                 node.index = node.addressable ? (numbered ? treeLines.count : indexed.count) : nil
                 if numbered {
                     let id = treeLines.count
                     let line = AXTreeLine(element: element, parent: parent, depth: level, id: id,
-                                          body: AXTextFormatter.body(node, details: details, inlineFocusAndSelection: false), focused: node.focused == true,
-                                          selectedText: node.selectedText)
+                                          body: AXTextFormatter.body(node, details: details, inlineFocusAndSelection: false, maxValueChars: maxValueChars),
+                                          focused: node.focused == true, selectedText: node.selectedText)
                     treeLines.append(line)
                     lines.append(line.rendered)
                 } else {
-                    lines.append(AXTextFormatter.line(node, level: level, details: details))
+                    lines.append(AXTextFormatter.line(node, level: level, details: details, maxValueChars: maxValueChars))
                 }
                 if let index = node.index {
                     indexed[index] = element
-                    let frame: JSONValue = node.bounds.map { .array([.number($0.x), .number($0.y), .number($0.width), .number($0.height)]) } ?? .null
-                    elements.append(.object([
-                        "elementId": .string(String(index)), "role": .string(node.role), "title": node.title.map(JSONValue.string) ?? .null,
-                        "value": node.value.map(JSONValue.string) ?? .null, "description": node.description.map(JSONValue.string) ?? .null,
-                        "identifier": node.identifier.map(JSONValue.string) ?? .null, "bounds": frame,
-                        "actions": .array(node.actions.map(JSONValue.string)), "enabled": node.enabled.map(JSONValue.bool) ?? .null,
-                        "valueWritable": node.valueWritable.map(JSONValue.bool) ?? .null, "selectionWritable": node.selectionWritable.map(JSONValue.bool) ?? .null,
-                        "selected": node.selected.map(JSONValue.bool) ?? .null,
-                        "selectedText": node.selectedText.map(JSONValue.string) ?? .null,
-                        "selectedRange": node.selectedRange.map { .array([.number(Double($0.location)), .number(Double($0.length))]) } ?? .null,
-                    ]))
+                    if includeElements { elements.append(elementJSON(index: index, node: node)) }
                 }
                 if node.role == "AXMenuBarItem" && !includeMenus { menusCollapsed = true; continue }
             }
             let childLevel = transparent ? level : level + 1
+            let nextParent = transparent ? parent : element
             let children = observation.children
-            if children.hasUnreadableElements { hasUnreadableElements = true }
+            if children.hasUnreadableElements {
+                hasUnreadableElements = true
+                markIncomplete(nextParent)
+            }
             if children.elementLimitReached { elementLimitReached = true }
             if children.parentIncomplete { lines.append(AXTextFormatter.unreadableChildLine(level: childLevel, positioned: false)) }
             for child in children.entries.reversed() {
-                pending.append((child, childLevel, depth + 1, transparent ? parent : element))
+                pending.append((child, childLevel, depth + 1, nextParent))
             }
         }
         if menusCollapsed { lines.append("Menu contents omitted; request includeMenus=true to expand.") }
         if elementLimitReached || depthLimitReached { lines.append(AXTextFormatter.truncation(maxElements: elementLimitReached ? maxElements : nil, maxDepth: depthLimitReached ? maxDepth : nil)) }
         return AXProjection(frame: menusCollapsed ? .menusCollapsed : .tree, tree: lines.joined(separator: "\n"), lines: treeLines, elements: elements, indexed: indexed,
-                            focusedWindowID: focusedWindowID, truncated: elementLimitReached || depthLimitReached, hasUnreadableElements: hasUnreadableElements)
+                            focusedWindowID: focusedWindowID, truncated: elementLimitReached || depthLimitReached, hasUnreadableElements: hasUnreadableElements,
+                            incompleteParents: incompleteParents, rootIncomplete: rootIncomplete)
     }
 }

@@ -1,13 +1,17 @@
 // Keyboard semantics follow DSH's MIT-licensed Cua Driver adaptation.
+import AppKit
 import CoreGraphics
 import Foundation
 
-/// Process-directed text and chords, with explicit system delivery for keystrokes and held keys.
+/// Process-directed text and chords, with explicit system delivery for keystrokes, media keys, text and held keys.
 final class KeyboardInput {
     private struct Key {
         let keyCode: CGKeyCode
         let flag: CGEventFlags
     }
+
+    /// Maximum UTF-16 code units guaranteed per CoreGraphics CGEvent.keyboardSetUnicodeString call.
+    static let maxUnicodeChunkUTF16 = 20
 
     private let connection: UUID
     private let held: HeldInputs
@@ -15,14 +19,16 @@ final class KeyboardInput {
     private let system: SystemKeyboardInput
     private let textEventInterval: Double
     private let checkCancellation: @Sendable () throws -> Void
+    private let layout: KeyboardLayout?
 
-    init(post: @escaping (CGEvent, Int32) -> Void, textEventInterval: Double, held: HeldInputs = HeldInputs(), connection: UUID = UUID(), system: SystemKeyboardInput? = nil, checkCancellation: @escaping @Sendable () throws -> Void = {}) {
+    init(post: @escaping (CGEvent, Int32) -> Void, textEventInterval: Double, held: HeldInputs = HeldInputs(), connection: UUID = UUID(), system: SystemKeyboardInput? = nil, layout: KeyboardLayout? = nil, checkCancellation: @escaping @Sendable () throws -> Void = {}) {
         self.connection = connection
         self.held = held
         self.postProcess = post
         self.system = system ?? SystemKeyboardInput(post: held.systemEvents.post)
         self.textEventInterval = textEventInterval
         self.checkCancellation = checkCancellation
+        self.layout = layout
     }
 
     private func post(_ event: CGEvent, _ pid: Int32, _ useSystemInput: Bool = false) {
@@ -32,7 +38,7 @@ final class KeyboardInput {
 
     func keyDown(_ name: String, app: String, useSystemInput: Bool = false, recipient: () throws -> ProcessIdentity) throws {
         let owner = HeldInputs.Owner(connection: connection, app: app)
-        let code = try Self.keyCode(name)
+        let code = try keyCode(name)
         let source = try CGEventSource.agentInput()
         let down = try Self.keyEvent(source: source, code: code, down: true, flags: [])
         try checkCancellation()
@@ -50,17 +56,99 @@ final class KeyboardInput {
     }
 
     func keyUp(_ name: String, app: String, useSystemInput: Bool = false, recipientIfUnheld: () throws -> ProcessIdentity) throws -> Bool {
-        try held.keyUp(owner: .init(connection: connection, app: app), name: name, code: Self.keyCode(name), system: useSystemInput,
+        try held.keyUp(owner: .init(connection: connection, app: app), name: name, code: keyCode(name), system: useSystemInput,
                     recipientIfUnheld: recipientIfUnheld)
     }
 
     /// Prepare every event before dispatch. On cancellation, release only the keys this call pressed.
-    func pressKey(_ name: String, modifiers: [String], to pid: Int32, useSystemInput: Bool = false) throws {
+    func pressKey(_ name: String, modifiers: [String], to pid: Int32, useSystemInput: Bool = false, repeatCount: Int = 1) throws {
+        try Self.validateRepeatCount(repeatCount)
+        if let mediaCode = Self.mediaKeyCode(name) {
+            guard modifiers.isEmpty else {
+                throw RequestParameters.invalid("Media key '\(name)' does not accept modifiers")
+            }
+            for index in 0..<repeatCount {
+                try checkCancellation()
+                try Self.postMediaKey(mediaCode, post: system.post)
+                if index + 1 < repeatCount { Thread.sleep(forTimeInterval: 0.016) }
+            }
+            return
+        }
+        let events = try buildPressEvents(name, modifiers: modifiers, to: pid, useSystemInput: useSystemInput)
+        for iteration in 0..<repeatCount {
+            var pressed = 0
+            do {
+                defer {
+                    for index in (0..<pressed).reversed() {
+                        post(events[index].up, pid, useSystemInput)
+                        if index > 0 { Thread.sleep(forTimeInterval: 0.008) }
+                    }
+                }
+                for event in events {
+                    try checkCancellation()
+                    if useSystemInput { try system.validateTarget(pid) }
+                    post(event.down, pid, useSystemInput)
+                    pressed += 1
+                    Thread.sleep(forTimeInterval: 0.008)
+                }
+            }
+            if iteration + 1 < repeatCount { Thread.sleep(forTimeInterval: 0.012) }
+        }
+        try checkCancellation()
+    }
+
+    /// Cooperative async variant using Task.sleep so AXWorker does not block its serial executor thread.
+    func pressKeyAsync(_ name: String, modifiers: [String], to pid: Int32, useSystemInput: Bool = false, repeatCount: Int = 1,
+                       isolation: isolated (any Actor)? = #isolation) async throws {
+        try Self.validateRepeatCount(repeatCount)
+        if let mediaCode = Self.mediaKeyCode(name) {
+            guard modifiers.isEmpty else {
+                throw RequestParameters.invalid("Media key '\(name)' does not accept modifiers")
+            }
+            for index in 0..<repeatCount {
+                try checkCancellation()
+                try Self.postMediaKey(mediaCode, post: system.post)
+                if index + 1 < repeatCount { try await Task.sleep(for: .milliseconds(16)) }
+            }
+            return
+        }
+        let events = try buildPressEvents(name, modifiers: modifiers, to: pid, useSystemInput: useSystemInput)
+        for iteration in 0..<repeatCount {
+            var pressed = 0
+            do {
+                defer {
+                    for index in (0..<pressed).reversed() {
+                        post(events[index].up, pid, useSystemInput)
+                    }
+                }
+                for event in events {
+                    try checkCancellation()
+                    if useSystemInput { try system.validateTarget(pid) }
+                    post(event.down, pid, useSystemInput)
+                    pressed += 1
+                    try await Task.sleep(for: .milliseconds(8))
+                }
+            }
+            if iteration + 1 < repeatCount { try await Task.sleep(for: .milliseconds(12)) }
+        }
+        try checkCancellation()
+    }
+
+    private static func validateRepeatCount(_ repeatCount: Int) throws {
+        guard (1...50).contains(repeatCount) else {
+            throw RequestParameters.invalid("pressKey repeat must be an integer from 1 to 50")
+        }
+    }
+
+    private func buildPressEvents(_ name: String, modifiers: [String], to pid: Int32, useSystemInput: Bool) throws -> [(down: CGEvent, up: CGEvent)] {
         try checkCancellation()
         var chord = try modifiers.map(Self.modifier)
         let isPlus = name == "+" || name.lowercased() == "plus"
+        let resolvedName = isPlus ? "=" : name
         if isPlus { chord.append(try Self.modifier("shift")) }
-        let code = try Self.keyCode(isPlus ? "=" : name)
+        let stroke = try resolveKeyStroke(resolvedName)
+        if stroke.shift { chord.append(try Self.modifier("shift")) }
+        let code = stroke.keyCode
         chord.append(Key(keyCode: code, flag: Self.namedModifier(name)?.flag ?? []))
         let alreadyHeld = held.snapshot(pid: pid, system: useSystemInput)
         guard alreadyHeld[code] == nil else {
@@ -83,71 +171,129 @@ final class KeyboardInput {
             try system.validateTarget(pid)
             try system.requireReleased(events.map { CGKeyCode($0.down.getIntegerValueField(.keyboardEventKeycode)) })
         }
-        var pressed = 0
-        do {
-            defer {
-                for index in (0..<pressed).reversed() {
-                    post(events[index].up, pid, useSystemInput)
-                    if index > 0 { Thread.sleep(forTimeInterval: 0.008) }
+        return events
+    }
+
+    /// Split text into typing steps: Return/Tab physical keys and extended grapheme clusters chunked within CoreGraphics's 20-UTF16 limit.
+    static func typingSteps(for text: String) -> [(physical: CGKeyCode?, utf16: [UniChar])] {
+        var steps: [(physical: CGKeyCode?, utf16: [UniChar])] = []
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        for character in normalized {
+            if character == "\n" || character == "\r" {
+                steps.append((36, []))
+            } else if character == "\t" {
+                steps.append((48, []))
+            } else {
+                let units = Array(String(character).utf16)
+                var offset = 0
+                while offset < units.count {
+                    let end = min(offset + maxUnicodeChunkUTF16, units.count)
+                    steps.append((nil, Array(units[offset..<end])))
+                    offset = end
                 }
             }
-            for event in events {
+        }
+        return steps
+    }
+
+    /// Send extended grapheme clusters as down/up pairs; line breaks and tabs use their physical keys.
+    func typeText(_ text: String, to pid: Int32, useSystemInput: Bool = false) throws {
+        try checkCancellation()
+        let source = try CGEventSource.agentInput()
+        let alreadyHeld = held.snapshot(pid: pid, system: useSystemInput)
+        let flags = alreadyHeld.values.reduce(useSystemInput ? system.currentFlags() : CGEventFlags()) { $0.union($1) }
+        if useSystemInput { try system.validateTarget(pid) }
+        for step in Self.typingSteps(for: text) {
+            try checkCancellation()
+            if useSystemInput { try system.validateTarget(pid) }
+            let (down, up) = try buildTypePair(step: step, source: source, flags: flags, alreadyHeld: alreadyHeld, useSystemInput: useSystemInput)
+            var keyHeld = false
+            do {
+                defer {
+                    if keyHeld {
+                        post(up, pid, useSystemInput)
+                        if textEventInterval > 0 { Thread.sleep(forTimeInterval: textEventInterval) }
+                    }
+                }
                 try checkCancellation()
-                if useSystemInput { try system.validateTarget(pid) }
-                post(event.down, pid, useSystemInput)
-                pressed += 1
-                Thread.sleep(forTimeInterval: 0.008)
+                post(down, pid, useSystemInput)
+                keyHeld = true
+                if textEventInterval > 0 { Thread.sleep(forTimeInterval: textEventInterval) }
+                try checkCancellation()
+                post(up, pid, useSystemInput)
+                keyHeld = false
+                if textEventInterval > 0 { Thread.sleep(forTimeInterval: textEventInterval) }
             }
         }
         try checkCancellation()
     }
 
-    /// Send Unicode scalars as down/up pairs; line breaks and tabs use their physical keys.
-    func typeText(_ text: String, to pid: Int32) throws {
+    /// Cooperative async variant using Task.sleep so long text does not block AXWorker's executor thread.
+    func typeTextAsync(_ text: String, to pid: Int32, useSystemInput: Bool = false,
+                       isolation: isolated (any Actor)? = #isolation) async throws {
         try checkCancellation()
         let source = try CGEventSource.agentInput()
-        let alreadyHeld = held.snapshot(pid: pid)
-        let flags = alreadyHeld.values.reduce(CGEventFlags()) { $0.union($1) }
-        for scalar in text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
+        let alreadyHeld = held.snapshot(pid: pid, system: useSystemInput)
+        let flags = alreadyHeld.values.reduce(useSystemInput ? system.currentFlags() : CGEventFlags()) { $0.union($1) }
+        if useSystemInput { try system.validateTarget(pid) }
+        let interval = textEventInterval > 0 ? Duration.nanoseconds(Int64((textEventInterval * 1_000_000_000).rounded())) : nil
+        for step in Self.typingSteps(for: text) {
             try checkCancellation()
-            let code: CGKeyCode
-            switch scalar.value {
-            case 10, 13: code = try Self.keyCode("Return")
-            case 9: code = try Self.keyCode("Tab")
-            default: code = 0
-            }
-            guard alreadyHeld[code] == nil else {
-                throw RequestParameters.invalid("Release the held physical key before typing text with its key code")
-            }
-            let down = try Self.keyEvent(source: source, code: code, down: true, flags: flags)
-            let up = try Self.keyEvent(source: source, code: code, down: false, flags: flags)
-            if code == 0 {
-                let units = Array(String(scalar).utf16)
-                units.withUnsafeBufferPointer { buffer in
-                    // A Unicode scalar always has one or two UTF-16 code units.
-                    down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress!)
-                    up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress!)
-                }
-            }
+            if useSystemInput { try system.validateTarget(pid) }
+            let (down, up) = try buildTypePair(step: step, source: source, flags: flags, alreadyHeld: alreadyHeld, useSystemInput: useSystemInput)
             var keyHeld = false
             do {
                 defer {
                     if keyHeld {
-                        post(up, pid)
-                        Thread.sleep(forTimeInterval: textEventInterval)
+                        post(up, pid, useSystemInput)
                     }
                 }
                 try checkCancellation()
-                post(down, pid)
+                post(down, pid, useSystemInput)
                 keyHeld = true
-                Thread.sleep(forTimeInterval: textEventInterval)
+                if let interval { try await Task.sleep(for: interval) }
                 try checkCancellation()
-                post(up, pid)
+                post(up, pid, useSystemInput)
                 keyHeld = false
-                Thread.sleep(forTimeInterval: textEventInterval)
+                if let interval { try await Task.sleep(for: interval) }
             }
         }
         try checkCancellation()
+    }
+
+    private func buildTypePair(step: (physical: CGKeyCode?, utf16: [UniChar]), source: CGEventSource,
+                               flags: CGEventFlags, alreadyHeld: [CGKeyCode: CGEventFlags], useSystemInput: Bool) throws -> (CGEvent, CGEvent) {
+        if let physical = step.physical {
+            guard alreadyHeld[physical] == nil else {
+                throw RequestParameters.invalid("Release the held physical key before typing text with its key code")
+            }
+            if useSystemInput { try system.requireReleased([physical]) }
+            return (
+                try Self.keyEvent(source: source, code: physical, down: true, flags: flags),
+                try Self.keyEvent(source: source, code: physical, down: false, flags: flags)
+            )
+        }
+        // Unicode events use virtualKey 0 when no physical key mapping is needed; never conflict with held 'a' (kVK_ANSI_A == 0).
+        var code: CGKeyCode = 0
+        var eventFlags = flags
+        if useSystemInput, step.utf16.count == 1, let scalar = UnicodeScalar(step.utf16[0]), scalar.isASCII {
+            let text = String(scalar)
+            let lower = text.lowercased()
+            if let mapped = layout?.stroke(for: lower) ?? Self.staticPrintableKeyCode(lower).map({ LayoutKeyStroke(keyCode: $0, shift: false) }) {
+                if alreadyHeld[mapped.keyCode] == nil {
+                    code = mapped.keyCode
+                    if mapped.shift || (text != lower) { eventFlags.formUnion(.maskShift) }
+                }
+            }
+        }
+        let down = try Self.keyEvent(source: source, code: code, down: true, flags: eventFlags)
+        let up = try Self.keyEvent(source: source, code: code, down: false, flags: eventFlags)
+        step.utf16.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+            up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+        }
+        return (down, up)
     }
 
     static func keyEvent(
@@ -161,12 +307,46 @@ final class KeyboardInput {
         return event
     }
 
+    static func isMediaKey(_ name: String) -> Bool { mediaKeyCode(name) != nil }
+
+    private static func mediaKeyCode(_ name: String) -> Int32? {
+        switch name.lowercased() {
+        case "volume_up": return 0      // NX_KEYTYPE_SOUND_UP
+        case "volume_down": return 1    // NX_KEYTYPE_SOUND_DOWN
+        case "brightness_up": return 2  // NX_KEYTYPE_BRIGHTNESS_UP
+        case "brightness_down": return 3 // NX_KEYTYPE_BRIGHTNESS_DOWN
+        case "mute": return 7           // NX_KEYTYPE_MUTE
+        case "play_pause": return 16    // NX_KEYTYPE_PLAY
+        case "next_track": return 17    // NX_KEYTYPE_NEXT
+        case "prev_track": return 18    // NX_KEYTYPE_PREVIOUS
+        default: return nil
+        }
+    }
+
+    private static func postMediaKey(_ keyType: Int32, post: (CGEvent) -> Void) throws {
+        for down in [true, false] {
+            let flags = NSEvent.ModifierFlags(rawValue: down ? 0xA00 : 0xB00)
+            let data1 = Int((keyType << 16) | (down ? 0xA00 : 0xB00))
+            guard let nsEvent = NSEvent.otherEvent(
+                with: .systemDefined, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: 0, context: nil, subtype: 8, data1: data1, data2: -1
+            ), let cgEvent = nsEvent.cgEvent else {
+                throw NativeFailure(code: "NATIVE_ERROR", message: "Could not create system media key event")
+            }
+            post(cgEvent)
+        }
+    }
+
     private static func namedModifier(_ name: String) -> Key? {
         switch name.lowercased() {
         case "command", "cmd": return Key(keyCode: 55, flag: .maskCommand)
+        case "right_command", "right_cmd": return Key(keyCode: 54, flag: .maskCommand)
         case "shift": return Key(keyCode: 56, flag: .maskShift)
+        case "right_shift": return Key(keyCode: 60, flag: .maskShift)
         case "option", "alt": return Key(keyCode: 58, flag: .maskAlternate)
+        case "right_option", "right_alt": return Key(keyCode: 61, flag: .maskAlternate)
         case "control", "ctrl": return Key(keyCode: 59, flag: .maskControl)
+        case "right_control", "right_ctrl": return Key(keyCode: 62, flag: .maskControl)
         case "fn": return Key(keyCode: 63, flag: .maskSecondaryFn)
         default: return nil
         }
@@ -183,7 +363,25 @@ final class KeyboardInput {
         try names.reduce(into: CGEventFlags()) { flags, name in flags.formUnion(try modifier(name).flag) }
     }
 
+    private func resolveKeyStroke(_ key: String) throws -> LayoutKeyStroke {
+        if let fixed = Self.fixedKeyCode(key) { return LayoutKeyStroke(keyCode: fixed, shift: false) }
+        let lower = key.lowercased()
+        if lower.count == 1, let mapped = layout?.stroke(for: lower) { return mapped }
+        if let staticCode = Self.staticPrintableKeyCode(lower) { return LayoutKeyStroke(keyCode: staticCode, shift: false) }
+        throw RequestParameters.invalid("Unknown key name: \(key)")
+    }
+
+    private func keyCode(_ key: String) throws -> CGKeyCode {
+        try resolveKeyStroke(key).keyCode
+    }
+
     static func keyCode(_ key: String) throws -> CGKeyCode {
+        if let fixed = fixedKeyCode(key) { return fixed }
+        if let printable = staticPrintableKeyCode(key.lowercased()) { return printable }
+        throw RequestParameters.invalid("Unknown key name: \(key)")
+    }
+
+    private static func fixedKeyCode(_ key: String) -> CGKeyCode? {
         if let modifier = namedModifier(key) { return modifier.keyCode }
         switch key.lowercased() {
         case "kp_0": return 82
@@ -211,6 +409,7 @@ final class KeyboardInput {
         case "delete", "backspace": return 51
         case "escape", "esc": return 53
         case "capslock": return 57
+        case "help", "insert": return 114
         case "home": return 115
         case "pageup": return 116
         case "del", "forward_delete": return 117
@@ -232,6 +431,20 @@ final class KeyboardInput {
         case "f10": return 109
         case "f11": return 103
         case "f12": return 111
+        case "f13": return 105
+        case "f14": return 107
+        case "f15": return 113
+        case "f16": return 106
+        case "f17": return 64
+        case "f18": return 79
+        case "f19": return 80
+        case "f20": return 90
+        default: return nil
+        }
+    }
+
+    private static func staticPrintableKeyCode(_ key: String) -> CGKeyCode? {
+        switch key {
         case "a": return 0
         case "s": return 1
         case "d": return 2
@@ -279,7 +492,7 @@ final class KeyboardInput {
         case "m": return 46
         case ".": return 47
         case "`": return 50
-        default: throw RequestParameters.invalid("Unknown key name: \(key)")
+        default: return nil
         }
     }
 }

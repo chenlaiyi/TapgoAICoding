@@ -23,12 +23,21 @@ struct AXTreeReadOptions: Equatable {
     let maxDepth: Int
     let includeMenus: Bool
     let details: Bool
+    let maxValueChars: Int?
+    let filter: AXTreeFilter
+    let rootElementID: String?
 
     init(_ params: RequestParameters) throws {
         maxElements = try params.integer("maxElements", in: NativeProtocol.elementRange)
         maxDepth = try params.integer("maxDepth", in: NativeProtocol.depthRange)
         includeMenus = try params.optionalBoolean("includeMenus") ?? false
         details = try params.optionalBoolean("details") ?? false
+        maxValueChars = try params.optionalInteger("maxValueChars", in: 16...100_000)
+        let interactiveOnly = try params.optionalBoolean("interactiveOnly") ?? false
+        let query = try params.optionalString("query")
+        let rolesList = try params.optionalStrings("roles")
+        filter = AXTreeFilter(interactiveOnly: interactiveOnly, query: query, roles: rolesList.map(Set.init))
+        rootElementID = try params.optionalString("rootElementId")
     }
 }
 
@@ -45,11 +54,13 @@ struct AXTreeBaseline {
         func focusSummary(_ rows: [AXTreeLine]) -> String {
             guard let focus else { return "" }
             let line = rows[focus]
-            if let text = line.selectedText, !text.isEmpty { return "\nSelected text: " + String(reflecting: text) }
+            if let text = line.selectedText, !text.isEmpty {
+                return "\nSelected text: " + String(reflecting: AXTextFormatter.truncate(text, maxChars: options.maxValueChars))
+            }
             return "\nThe focused UI element is \(line.id) \(line.body)"
         }
         projection.tree += focusSummary(lines)
-        guard !projection.truncated, !projection.hasUnreadableElements else { return nil }
+        guard !projection.truncated else { return nil }
         guard let previous, options == previous.options, projection.frame == previous.frame else {
             return AXTreeBaseline(frame: projection.frame, options: options, lines: lines)
         }
@@ -96,7 +107,52 @@ struct AXTreeBaseline {
                 insertionPath.removeAll(keepingCapacity: true)
             }
         }
-        let deleted = previous.lines.compactMap { ids[$0.element] == nil ? $0.id : nil }.sorted()
+        // Unreadable branches cannot prove that missing children under them were removed.
+        func underIncompleteBranch(_ line: AXTreeLine) -> Bool {
+            if projection.rootIncomplete { return true }
+            var current = line.parent
+            var hops = 0
+            while let parent = current, hops < 256 {
+                if projection.incompleteParents.contains(parent) { return true }
+                current = old[parent]?.parent
+                hops += 1
+            }
+            return false
+        }
+        var deleted: [Int] = []
+        var carriedSet = Set<AXUIElement>()
+        for previousLine in previous.lines where ids[previousLine.element] == nil {
+            if underIncompleteBranch(previousLine) {
+                carriedSet.insert(previousLine.element)
+            } else {
+                deleted.append(previousLine.id)
+            }
+        }
+        // Keep carried-over lines at their original relative positions so transient unreadable nodes do not emit spurious moves on recovery.
+        let baselineLines: [AXTreeLine]
+        if carriedSet.isEmpty {
+            baselineLines = lines
+        } else {
+            var merged: [AXTreeLine] = []
+            merged.reserveCapacity(lines.count + carriedSet.count)
+            var pendingCarried: [AXTreeLine] = []
+            var carryBefore: [AXUIElement: [AXTreeLine]] = [:]
+            for previousLine in previous.lines {
+                if carriedSet.contains(previousLine.element) {
+                    pendingCarried.append(previousLine)
+                } else if ids[previousLine.element] != nil, !pendingCarried.isEmpty {
+                    carryBefore[previousLine.element] = pendingCarried
+                    pendingCarried.removeAll(keepingCapacity: true)
+                }
+            }
+            for line in lines {
+                if let prior = carryBefore[line.element] { merged.append(contentsOf: prior) }
+                merged.append(line)
+            }
+            merged.append(contentsOf: pendingCarried)
+            baselineLines = merged
+        }
+        deleted.sort()
         let target = windowTitle.map { " for Window: " + String(reflecting: $0) } ?? ""
         var delta = "There has been no change in the accessibility tree" + target + "."
         if !deleted.isEmpty || !changes.isEmpty {
@@ -105,20 +161,26 @@ struct AXTreeBaseline {
             if !deleted.isEmpty { output.append("Removed element IDs: " + ranges(deleted)) }
             delta = output.joined(separator: "\n")
         }
+        if projection.hasUnreadableElements {
+            delta += "\n[Some elements could not be read; missing children under incomplete parents were not marked removed.]"
+        }
 
         // Full observations number rows densely. Publish only the remapped IDs for actionable rows.
         var actions: [Int: AXUIElement] = [:]
+        let hasElements = !projection.elements.isEmpty
         var actionIndex = 0
         for (dense, line) in lines.enumerated() where projection.indexed[dense] != nil {
-            var record = projection.elements[actionIndex].object!
             actions[line.id] = line.element
-            record["elementId"] = .string(String(line.id))
-            projection.elements[actionIndex] = .object(record)
-            actionIndex += 1
+            if hasElements {
+                var record = projection.elements[actionIndex].object!
+                record["elementId"] = .string(String(line.id))
+                projection.elements[actionIndex] = .object(record)
+                actionIndex += 1
+            }
         }
         projection.indexed = actions
         projection.tree = delta + focusSummary(lines)
-        return AXTreeBaseline(frame: projection.frame, options: options, lines: lines)
+        return AXTreeBaseline(frame: projection.frame, options: options, lines: baselineLines)
     }
 
     /// Retain an ordered subsequence of each parent's children. Other surviving children need an explicit move.

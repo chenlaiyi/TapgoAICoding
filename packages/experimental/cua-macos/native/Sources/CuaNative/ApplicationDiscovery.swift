@@ -49,9 +49,21 @@ struct InstalledApplication: Sendable, Equatable {
             return [app]
         }
         let manager = FileManager.default
-        let roots = roots ?? manager.urls(for: .applicationDirectory, in: [.localDomainMask, .systemDomainMask, .userDomainMask])
+        let useSystemDefaults = roots == nil
+        var searchRoots = roots ?? manager.urls(for: .applicationDirectory, in: [.localDomainMask, .systemDomainMask, .userDomainMask])
+        if useSystemDefaults {
+            let coreServicesApps = URL(fileURLWithPath: "/System/Library/CoreServices/Applications")
+            if manager.fileExists(atPath: coreServicesApps.path) { searchRoots.append(coreServicesApps) }
+        }
         var apps: [String: InstalledApplication] = [:]
-        for root in roots {
+        func consider(_ app: InstalledApplication) throws {
+            guard all || app.matches(query, exact: exact) else { return }
+            apps[app.path] = app
+            if !all && apps.count > limit {
+                throw NativeFailure(code: "AMBIGUOUS_APP", message: "Too many matching applications; use a more specific name or path")
+            }
+        }
+        for root in searchRoots {
             try cancellation.check()
             guard manager.fileExists(atPath: root.path),
                   let entries = manager.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -60,12 +72,23 @@ struct InstalledApplication: Sendable, Equatable {
                 try cancellation.check()
                 if url.pathExtension.lowercased() == "app" {
                     entries.skipDescendants()
-                    if let app = InstalledApplication.read(url), all || app.matches(query, exact: exact) { apps[app.path] = app }
+                    if let app = InstalledApplication.read(url) { try consider(app) }
                 }
-                if !all && apps.count > limit { throw NativeFailure(code: "AMBIGUOUS_APP", message: "Too many matching applications; use a more specific name or path") }
             }
         }
-        if !all, roots.isEmpty || apps.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query),
+        if useSystemDefaults {
+            let coreServices = URL(fileURLWithPath: "/System/Library/CoreServices")
+            if all {
+                // Keep broad listing focused by adding Finder without enumerating internal CoreServices daemons.
+                if let finder = InstalledApplication.read(coreServices.appendingPathComponent("Finder.app")) { try consider(finder) }
+            } else if let direct = try? manager.contentsOfDirectory(at: coreServices, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for url in direct where url.pathExtension.lowercased() == "app" {
+                    try cancellation.check()
+                    if let app = InstalledApplication.read(url) { try consider(app) }
+                }
+            }
+        }
+        if !all, searchRoots.isEmpty || apps.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query),
            let app = InstalledApplication.read(url), app.matches(query, exact: exact) { apps[app.path] = app }
         return apps.values.sorted { $0.path < $1.path }
     }

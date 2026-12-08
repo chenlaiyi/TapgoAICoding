@@ -47,16 +47,20 @@ const GENERIC_ICON = <IconSparkleRegular size={14} />
  * reading an application.
  */
 const ACTION_ICONS: Readonly<Record<CuaActionKind, React.JSX.Element>> = {
-  click: CURSOR, doubleClick: CURSOR, rightClick: CURSOR, middleClick: CURSOR, mouseMove: CURSOR,
+  click: CURSOR, doubleClick: CURSOR, tripleClick: CURSOR, rightClick: CURSOR, middleClick: CURSOR,
+  backClick: CURSOR, forwardClick: CURSOR, mouseMove: CURSOR,
   rightDoubleClick: CURSOR, middleDoubleClick: CURSOR, rightDoubleClickAndHold: CURSOR, middleDoubleClickAndHold: CURSOR,
-  clickAndHold: CURSOR, doubleClickAndHold: CURSOR, rightClickAndHold: CURSOR, middleClickAndHold: CURSOR,
+  clickAndHold: CURSOR, doubleClickAndHold: CURSOR, tripleClickAndHold: CURSOR, rightClickAndHold: CURSOR, middleClickAndHold: CURSOR,
   mouseDown: CURSOR, mouseUp: CURSOR, rightMouseDown: CURSOR, rightMouseUp: CURSOR, middleMouseDown: CURSOR, middleMouseUp: CURSOR,
-  drag: CURSOR, rightDrag: CURSOR, middleDrag: CURSOR, scroll: CURSOR, performAction: CURSOR, selectText: CURSOR,
-  placeCursorBefore: CURSOR, placeCursorAfter: CURSOR,
-  typeText: KEYBOARD, paste: KEYBOARD, pressKey: KEYBOARD, keyDown: KEYBOARD, keyUp: KEYBOARD, setValue: KEYBOARD,
+  drag: CURSOR, rightDrag: CURSOR, middleDrag: CURSOR, scroll: CURSOR, gesture: CURSOR, batch: CURSOR,
+  performAction: CURSOR, selectText: CURSOR, placeCursorBefore: CURSOR, placeCursorAfter: CURSOR,
+  typeText: KEYBOARD, paste: KEYBOARD, getClipboard: KEYBOARD, setClipboard: KEYBOARD,
+  pressKey: KEYBOARD, keyDown: KEYBOARD, keyUp: KEYBOARD, setValue: KEYBOARD,
   screenshot: SCREENSHOT,
-  getCapabilities: WINDOW, listApps: WINDOW, findApps: WINDOW, findAllApps: WINDOW, getApp: WINDOW, launchApp: WINDOW, activate: WINDOW,
-  show: WINDOW, listWindows: WINDOW, getState: WINDOW, getAppState: WINDOW, getStateChanges: WINDOW, getAppStateChanges: WINDOW,
+  getCapabilities: WINDOW, getDisplays: WINDOW, listApps: WINDOW, findApps: WINDOW, findAllApps: WINDOW,
+  getApp: WINDOW, launchApp: WINDOW, activate: WINDOW, show: WINDOW, listWindows: WINDOW,
+  getState: WINDOW, getAppState: WINDOW, getStateChanges: WINDOW, getAppStateChanges: WINDOW,
+  getFocusedElement: WINDOW, getElementAtPoint: WINDOW, waitFor: WINDOW,
   listActions: WINDOW, getActionSchema: WINDOW,
 }
 

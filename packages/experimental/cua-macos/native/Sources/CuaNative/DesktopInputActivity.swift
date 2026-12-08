@@ -17,13 +17,24 @@ final class SystemInputEvents: @unchecked Sendable {
     private let now: () -> Double
     private let idleSeconds: (CGEventSourceStateID, CGEventType) -> Double
     private let deliver: (CGEvent) -> Void
+    /// Cushion absorbing asynchronous HID tap queuing delay into WindowServer so agent posts are not misattributed to user input.
+    private let postGrace: Double
 
-    init(now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+    init() {
+        self.now = { ProcessInfo.processInfo.systemUptime }
+        self.idleSeconds = CGEventSource.secondsSinceLastEventType(_:eventType:)
+        self.deliver = { $0.post(tap: .cghidEventTap) }
+        self.postGrace = 0.015
+    }
+
+    init(now: @escaping () -> Double,
          idleSeconds: @escaping (CGEventSourceStateID, CGEventType) -> Double = CGEventSource.secondsSinceLastEventType(_:eventType:),
-         deliver: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+         deliver: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
+         postGrace: Double = 0) {
         self.now = now
         self.idleSeconds = idleSeconds
         self.deliver = deliver
+        self.postGrace = postGrace
     }
 
     func post(_ event: CGEvent) {
@@ -46,7 +57,7 @@ final class SystemInputEvents: @unchecked Sendable {
         guard age.isFinite, age >= 0 else { return nil }
         // Sampling the clock before the query gives a lower bound on when the input occurred.
         let occurredAt = start - age
-        if let post = posts[type], occurredAt <= post.through { return post.previousUserInput }
+        if let post = posts[type], occurredAt <= post.through + postGrace { return post.previousUserInput }
         return occurredAt
     }
 
@@ -82,16 +93,26 @@ final class SystemInputEvents: @unchecked Sendable {
     enum Gap { case success(JSONValue), failed }
     typealias Submit = (_ queueDeadline: ContinuousClock.Instant?, _ check: @escaping @MainActor () throws -> Void) async throws -> JSONValue
 
-    static func protection(_ method: String, params: RequestParameters) -> Protection {
+    nonisolated static func protection(_ method: String, params: RequestParameters) -> Protection {
         if method == "activate" || method == "show" { return .window }
         if ["sendKeyEvent", "toggleMouse"].contains(method), params.values["direction"] == .string("up") { return .background }
-        return params.values["useSystemInput"] == .bool(true) ? .system : .background
+        if params.values["useSystemInput"] == .bool(true) { return .system }
+        if method == "drag", params.values["targetWindowId"] != nil || params.values["targetAppHandle"] != nil { return .system }
+        if method == "pressKey", let key = params.values["key"]?.string, KeyboardInput.isMediaKey(key) { return .system }
+        if method == "batch", case .array(let steps) = params.values["steps"] {
+            for step in steps {
+                guard let object = step.object else { continue }
+                if object["useSystemInput"] == .bool(true) { return .system }
+                if object["op"] == .string("pressKey"), let key = object["key"]?.string, KeyboardInput.isMediaKey(key) { return .system }
+            }
+        }
+        return .background
     }
 
-    /// Check immediately, then at fixed quiet intervals through the wait deadline. Each attempt checks under the desktop slot.
+    /// Check immediately, then back off by the remaining quiet deficit through the wait deadline. Each attempt checks under the desktop slot.
     func findGap(quietFor: Int = 500, maxWait: Int = 2000, type: SystemInputEvents.Scope = .all,
                  submit: Submit = { _, check in try check(); return .null }) async throws -> Gap {
-        struct Busy: Error {}
+        struct Busy: Error { let deficitMs: Int }
         let quiet = Double(quietFor) / 1000
         let deadline = now() + .milliseconds(maxWait)
         var finalCheck = maxWait == 0
@@ -104,14 +125,17 @@ final class SystemInputEvents: @unchecked Sendable {
                     // Timers may wake late. A final probe needs a gap that was already quiet at its scheduled deadline.
                     if late > .zero && !last { throw Self.expired }
                     if let age = self.sample(type) {
-                        if age < quiet { throw Busy() }
+                        if age < quiet {
+                            let needed = Int(((quiet - age) * 1000).rounded(.up))
+                            throw Busy(deficitMs: min(quietFor, max(20, needed)))
+                        }
                         if last && maxWait > 0 && late > .zero && age - quiet < late / .seconds(1) { throw Self.expired }
                     }
                 })
-            } catch is Busy {
+            } catch let busy as Busy {
                 let remaining = now().duration(to: deadline)
                 guard !finalCheck, remaining > .zero else { return .failed }
-                let interval = min(.milliseconds(quietFor), remaining)
+                let interval = min(.milliseconds(busy.deficitMs), remaining)
                 finalCheck = interval == remaining
                 try await backoff(interval)
             }

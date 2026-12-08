@@ -9,11 +9,11 @@ import type { CuaCapabilities, CuaElementId, CuaOperation } from '../src/types.t
 /** Element ids are opaque strings; these fixtures use the macOS decimal form. */
 const element = (id: string): CuaElementId => brandString<CuaElementId>(id)
 
-const capabilities: CuaCapabilities = {
+const capabilities = {
   platform: 'macos', systemInput: true, permissions: { accessibility: true, screenRecording: true }, appLevelAccessibility: true,
-  keyboard: ['app'], sessionLocked: false, methods: ['getCapabilities', 'getApp', 'getState', 'screenshot'],
-  coordinateSpace: 'screenshot-pixels', browser: false,
-}
+  keyboard: ['app'] as ('app' | 'window')[], sessionLocked: false, methods: ['getCapabilities', 'getApp', 'getState', 'screenshot'],
+  coordinateSpace: 'screenshot-pixels' as const, browser: false as const,
+} satisfies CuaCapabilities
 const selected = { appHandle: 'app-17', name: 'Editor', running: true }
 const bounds = { x: 0, y: 0, width: 640, height: 480 }
 const snapshot = {

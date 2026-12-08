@@ -198,6 +198,12 @@ private func acceptConnections(listener: SharedSocket, lifetime: SharedHelperLif
         guard !lifetime.isStopping else { channel.shutdown(); disconnected(id); return }
         let lifetime = self.lifetime
         let onFatal: @MainActor @Sendable () -> Void = { [weak self] in self?.closeConnections() }
+        let onRestart: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.lifetime.abort(grace: self.lifetime.shutdownGrace, status: 0)
+            self.closeConnections()
+            self.exitIfEmpty()
+        }
         let coordinator = RequestCoordinator(configuration: configuration, capture: capture, channel: channel, cancellation: cancellation,
             scheduler: scheduler, writer: writer, permissions: permissions, connectionID: id, activity: activity, inputMonitor: inputMonitor, onClose: { [weak self] in
                 channel.shutdown()
@@ -206,7 +212,7 @@ private func acceptConnections(listener: SharedSocket, lifetime: SharedHelperLif
             }, onFatal: { [lifetime, onFatal] _, grace in
                 lifetime.abort(grace: grace)
                 Task { @MainActor [onFatal] in onFatal() }
-            })
+            }, onRestart: onRestart)
         connections[id] = coordinator
         startupDeadline?.cancel()
         coordinator.start()

@@ -13,7 +13,7 @@ const IMAGE = Object.freeze({ attachmentId: 'sha256:screenshot', path: '/images/
 const bounds = { x: -640, y: 100, width: 640, height: 480 }
 const selected = { appHandle: 'app-17', pid: 17, name: 'Editor', bundleId: 'test.editor', isRunning: true, running: true }
 const delivered = { dispatched: true }
-const capabilities: CuaCapabilities = { platform: 'macos', systemInput: true, sessionLocked: false, permissions: { accessibility: true, screenRecording: false }, appLevelAccessibility: true, keyboard: ['app'], methods: ['getState', 'click'], coordinateSpace: 'screenshot-pixels', browser: false }
+const capabilities = { platform: 'macos', systemInput: true, sessionLocked: false, permissions: { accessibility: true, screenRecording: false }, appLevelAccessibility: true, keyboard: ['app'] as ('app' | 'window')[], methods: ['getState', 'click'], coordinateSpace: 'screenshot-pixels' as const, browser: false as const } satisfies CuaCapabilities
 
 function windowInfo(windowId: string) {
   return { windowId, appName: 'Editor', title: `Document ${windowId}`, bounds, isOnScreen: true, onCurrentSpace: null }
@@ -21,7 +21,7 @@ function windowInfo(windowId: string) {
 
 function fixture() {
   let windows = [windowInfo('23')]
-  let currentCapabilities: CuaCapabilities = capabilities
+  let currentCapabilities: Omit<CuaCapabilities, 'diagnostics'> = capabilities
   let generation = 0
   const dispatch = vi.fn(async ({ method, params }: CuaOperation): Promise<JsonValue> => {
     switch (method) {
@@ -51,7 +51,7 @@ function fixture() {
     dispatch, api: createCuaApi(dispatch),
     setWindows: (ids: string[]) => { windows = ids.map(windowInfo) },
     setWindowRecords: (records: ReturnType<typeof windowInfo>[]) => { windows = records },
-    setCapabilities: (value: CuaCapabilities) => { currentCapabilities = value },
+    setCapabilities: (value: Omit<CuaCapabilities, 'diagnostics'>) => { currentCapabilities = value },
   }
 }
 
@@ -336,7 +336,7 @@ describe('pointer buttons and modifiers', () => {
       useSystemInput: true, mouseButton: 'middle', modifiers: ['shift', 'option'],
     } })
     const count = f.dispatch.mock.calls.length
-    await expect(window.click(element('0'), { mouseButton: 'middle', clickCount: 2 })).rejects.toThrow('Only left double-click')
+    await expect(window.click(element('0'), { mouseButton: 'middle', clickCount: 2 })).rejects.toThrow('Only left multi-click')
     expect(f.dispatch).toHaveBeenCalledTimes(count)
   })
 })
@@ -510,7 +510,7 @@ describe('application and window observations', () => {
     await second.click(element('3'))
     expect(f.dispatch.mock.calls.slice(-3).map(([operation]) => operation)).toEqual([
       { method: 'setValue', params: { appHandle: 'app-17', snapshotId: 'snapshot-3', elementId: '1', value: 'First document' } },
-      { method: 'click', params: { appHandle: 'app-17', snapshotId: 'snapshot-3', elementId: '2', windowId: '23' } },
+      { method: 'click', params: { appHandle: 'app-17', snapshotId: 'snapshot-2', elementId: '2', windowId: '23' } },
       { method: 'click', params: { appHandle: 'app-17', snapshotId: 'snapshot-3', elementId: '3', windowId: '24' } },
     ])
     expect(first.windowId).toBe('23')
@@ -587,7 +587,7 @@ describe('application and window observations', () => {
     await second.getAccessibilityTree()
     await first.click([10, 20])
     expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'click', params: {
-      appHandle: 'app-17', windowId: '23', x: 10, y: 20, mouseButton: 'left', clickCount: 1,
+      appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-2', x: 10, y: 20, mouseButton: 'left', clickCount: 1,
     } })
     await second.click([10, 20])
     expect(f.dispatch.mock.calls.at(-1)?.[0]).toMatchObject({ params: { snapshotId: 'snapshot-3', windowId: '24' } })
@@ -940,7 +940,7 @@ describe('input actions', () => {
     ['negative coordinate', ({ window }) => window.click([-1, 0])],
     ['empty value element id', ({ window }) => window.setValue(element(''), 'value')],
     ['zero scroll', ({ window }) => window.scroll({ x: 0, y: 0, deltaLinesX: 0, deltaLinesY: 0 })],
-    ['oversized scroll', ({ window }) => window.scroll({ x: 0, y: 0, deltaLinesX: 11, deltaLinesY: 0 })],
+    ['oversized scroll', ({ window }) => window.scroll({ x: 0, y: 0, deltaLinesX: 101, deltaLinesY: 0 })],
     ['fractional scroll', ({ window }) => window.scroll({ x: 0, y: 0, deltaLinesX: 0.5, deltaLinesY: 0 })],
     ['negative drag point', ({ window }) => window.drag([0, 0], [-1, 3])],
     ['empty key', ({ app }) => app.pressKey('')],
@@ -1287,4 +1287,215 @@ it('forwards explicit system input for clicks and both keyboard operations', asy
   expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'sendKeyEvent', params: {
     appHandle: 'app-17', key: 'shift', direction: 'down', useSystemInput: true,
   } })
+})
+
+it('exposes displays, clipboard, background app listing, and enriched AX tree options', async () => {
+  const f = fixture()
+  f.dispatch.mockResolvedValueOnce([
+    { displayId: '1', isMain: true, bounds: { x: 0, y: 0, width: 1728, height: 1117 }, visibleBounds: { x: 0, y: 37, width: 1728, height: 1080 }, scaleFactor: 2 },
+  ])
+  expect(await f.api.getDisplays()).toEqual([
+    { displayId: '1', isMain: true, bounds: { x: 0, y: 0, width: 1728, height: 1117 }, visibleBounds: { x: 0, y: 37, width: 1728, height: 1080 }, scaleFactor: 2 },
+  ])
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getDisplays', params: {} })
+
+  f.dispatch.mockResolvedValueOnce({ format: 'text', data: 'copied', availableTypes: ['public.utf8-plain-text'] })
+  expect(await f.api.getClipboard()).toEqual({ format: 'text', data: 'copied', availableTypes: ['public.utf8-plain-text'] })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getClipboard', params: {} })
+
+  f.dispatch.mockResolvedValueOnce({ format: 'html', data: '<b>hi</b>', availableTypes: ['public.html'] })
+  expect(await f.api.getClipboard('html')).toEqual({ format: 'html', data: '<b>hi</b>', availableTypes: ['public.html'] })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getClipboard', params: { format: 'html' } })
+
+  await expect(f.api.setClipboard('plain')).resolves.toEqual(delivered)
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'setClipboard', params: { text: 'plain' } })
+  await expect(f.api.setClipboard('{\\rtf1 hi}', 'rtf')).resolves.toEqual(delivered)
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'setClipboard', params: { text: '{\\rtf1 hi}', format: 'rtf' } })
+
+  await f.api.listApps({ includeBackground: true })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'listApps', params: { includeBackground: true } })
+
+  const app = await f.api.getApp('Editor')
+  const win = await app.getWindow('23')
+  await win.getAccessibilityTree()
+  // Read app-wide AFTER window read so app snapshot is newer than window snapshot.
+  await app.getAccessibilityTree()
+  await win.click(element('4'))
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'click', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-2', elementId: '4',
+  } })
+
+  await win.getAccessibilityTree({
+    maxValueChars: 120, rootElementId: element('4'), interactiveOnly: true, query: 'Save', roles: ['AXButton'],
+  })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getState', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-2', rootElementId: '4',
+    maxValueChars: 120, interactiveOnly: true, query: 'Save', roles: ['AXButton'],
+  } })
+})
+
+it('tracks auxiliary element snapshots from getFocusedElement and getElementAtPoint with LRU eviction', async () => {
+  const f = fixture()
+  const app = await f.api.getApp('Editor')
+  const win = await app.getWindow('23')
+  await win.getAccessibilityTree()
+
+  // Missing elementId/snapshotId leaves tree snapshot untouched.
+  f.dispatch.mockResolvedValueOnce({ appHandle: 'app-17', windowId: null, element: null })
+  expect(await app.getFocusedElement()).toEqual({ appHandle: 'app-17', windowId: null, element: null })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getFocusedElement', params: { appHandle: 'app-17' } })
+
+  f.dispatch.mockResolvedValueOnce({
+    appHandle: 'app-17', windowId: '23', snapshotId: 'aux-focus', elementId: '100000001',
+    element: { role: 'AXTextField', value: 'hello' }, line: '[100000001] AXTextField',
+  })
+  const focused = await app.getFocusedElement({ maxValueChars: 64 })
+  expect(focused.elementId).toBe('100000001')
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getFocusedElement', params: { appHandle: 'app-17', maxValueChars: 64 } })
+
+  // Auxiliary ID routes to its own snapshot while normal tree element IDs still use snapshot-1.
+  await win.invoke(element('100000001'))
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'invoke', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'aux-focus', elementId: '100000001',
+  } })
+  await win.invoke(element('5'))
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'invoke', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', elementId: '5',
+  } })
+
+  // getElementAtPoint with and without optional parameters + >32 entries to exercise eviction.
+  f.dispatch.mockResolvedValueOnce({
+    appHandle: 'app-17', windowId: '23', snapshotId: 'aux-hit-0', elementId: '100000002',
+    element: { role: 'AXButton' },
+  })
+  await win.getElementAtPoint([10, 20])
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getElementAtPoint', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', x: 10, y: 20,
+  } })
+  for (let i = 1; i <= 33; i += 1) {
+    f.dispatch.mockResolvedValueOnce({
+      appHandle: 'app-17', windowId: '23', snapshotId: `aux-hit-${i}`, elementId: `${100000002 + i}`,
+      element: { role: 'AXButton' },
+    })
+    await win.getElementAtPoint([500, 500], { relative: true, maxValueChars: 40 })
+  }
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'getElementAtPoint', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', x: 500, y: 500, relative: true, maxValueChars: 40,
+  } })
+  // Evicted oldest auxiliary ID ('100000001') falls back to the window's tree snapshot.
+  await win.invoke(element('100000001'))
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'invoke', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', elementId: '100000001',
+  } })
+})
+
+it('supports waitFor, batch, region screenshots, pixel scroll, waypoint/cross-window drag, gestures, and repeat keys', async () => {
+  const f = fixture()
+  const app = await f.api.getApp('Editor')
+  const win = await app.getWindow('23')
+
+  // waitFor without and with optional fields
+  f.dispatch.mockResolvedValueOnce({ matched: true, event: 'windowCreated', elapsedMs: 12, windowId: '24' })
+  expect(await app.waitFor({ event: 'windowCreated' })).toEqual({ matched: true, event: 'windowCreated', elapsedMs: 12, windowId: '24' })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'waitFor', params: { appHandle: 'app-17', event: 'windowCreated' } })
+
+  // batch without active snapshot and without stopOnError
+  f.dispatch.mockResolvedValueOnce({
+    completed: 1, total: 1, dispatched: true,
+    results: [{ index: 0, op: 'pressKey', ok: true, result: { dispatched: true } }],
+  })
+  await app.batch([{ op: 'pressKey', key: 'Return', useSystemInput: true }])
+  expect(f.dispatch).toHaveBeenLastCalledWith({
+    method: 'batch',
+    params: { appHandle: 'app-17', steps: [{ op: 'pressKey', key: 'Return', useSystemInput: true }] },
+  })
+
+  await win.getAccessibilityTree()
+  f.dispatch.mockResolvedValueOnce({ matched: false, event: 'valueChanged', elapsedMs: 100 })
+  await win.waitFor({ event: 'valueChanged', elementId: element('9'), titleContains: 'Done', timeoutMs: 250 })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'waitFor', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', elementId: '9',
+    event: 'valueChanged', titleContains: 'Done', timeoutMs: 250,
+  } })
+
+  f.dispatch.mockResolvedValueOnce({ completed: 3, total: 3, dispatched: true, results: [] })
+  await win.batch([
+    { op: 'invoke', elementId: '9' },
+    { op: 'invoke', elementId: '9', snapshotId: 'explicit-snap' },
+    { op: 'sleep', ms: 5 },
+  ], { stopOnError: false })
+  expect(f.dispatch).toHaveBeenLastCalledWith({
+    method: 'batch',
+    params: {
+      appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', stopOnError: false,
+      steps: [
+        { op: 'invoke', elementId: '9', snapshotId: 'snapshot-1' },
+        { op: 'invoke', elementId: '9', snapshotId: 'explicit-snap' },
+        { op: 'sleep', ms: 5 },
+      ],
+    },
+  })
+
+  // Reject batch useSystemInput step when provider disables system input
+  const noSys = fixture()
+  noSys.setCapabilities({ ...capabilities, systemInput: false })
+  const noSysApp = await noSys.api.getApp('Editor')
+  await expect(noSysApp.batch([{ op: 'pressKey', key: 'a', useSystemInput: true }]))
+    .rejects.toThrow('batch useSystemInput: not accepted for these arguments')
+
+  // Region screenshot options
+  await win.getScreenshot({ rect: { x: 10, y: 20, width: 100, height: 80 }, relative: true, showsCursor: true })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'screenshot', params: {
+    appHandle: 'app-17', windowId: '23', rect: { x: 10, y: 20, width: 100, height: 80 }, relative: true, showsCursor: true,
+  } })
+
+  // pressKey repeat + typeText/paste useSystemInput
+  await app.pressKey('Down', ['shift'], { repeat: 5 })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'pressKey', params: {
+    appHandle: 'app-17', key: 'Down', modifiers: ['shift'], repeat: 5,
+  } })
+  await app.typeText('hello', { useSystemInput: true })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'typeText', params: { appHandle: 'app-17', text: 'hello', useSystemInput: true } })
+  await app.paste('<b>x</b>', { format: 'html', useSystemInput: true })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'paste', params: { appHandle: 'app-17', text: '<b>x</b>', format: 'html', useSystemInput: true } })
+
+  // Pixel scroll + modifiers + zero-delta rejection
+  await expect(win.scroll({ x: 10, y: 20, unit: 'pixel' })).rejects.toThrow('At least one scroll delta must be nonzero')
+  await win.scroll({ x: 10, y: 20, unit: 'pixel', deltaPixelsX: -30, deltaPixelsY: 40, modifiers: ['command'], useSystemInput: true })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'scroll', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1', x: 10, y: 20,
+    unit: 'pixel', deltaPixelsX: -30, deltaPixelsY: 40, modifiers: ['command'], useSystemInput: true,
+  } })
+
+  // Drag with durationMs, steps, waypoints, targetWindowId, targetAppHandle
+  await win.drag([10, 20], [80, 90], {
+    durationMs: 300, steps: 15, waypoints: [{ x: 40, y: 50 }], targetWindowId: '99', targetAppHandle: 'app-99', useSystemInput: true,
+  })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'drag', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1',
+    fromX: 10, fromY: 20, toX: 80, toY: 90,
+    durationMs: 300, steps: 15, waypoints: [{ x: 40, y: 50 }], targetWindowId: '99', targetAppHandle: 'app-99', useSystemInput: true,
+  } })
+
+  // Gestures: magnify, rotate, swipe
+  await win.gesture({ x: 100, y: 100, kind: 'magnify', magnification: 0.25, relative: true, useSystemInput: true })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'gesture', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1',
+    x: 100, y: 100, kind: 'magnify', magnification: 0.25, relative: true, useSystemInput: true,
+  } })
+  await win.gesture({ x: 100, y: 100, kind: 'rotate', rotation: 45 })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'gesture', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1',
+    x: 100, y: 100, kind: 'rotate', rotation: 45,
+  } })
+  await win.gesture({ x: 100, y: 100, kind: 'swipe', direction: 'left' })
+  expect(f.dispatch).toHaveBeenLastCalledWith({ method: 'gesture', params: {
+    appHandle: 'app-17', windowId: '23', snapshotId: 'snapshot-1',
+    x: 100, y: 100, kind: 'swipe', direction: 'left',
+  } })
+
+  // Triple click & back/forward buttons
+  await win.click([10, 20], { clickCount: 3 })
+  await win.click([10, 20], { mouseButton: 'back' })
+  await win.toggleMouse('forward', 'down')
 })

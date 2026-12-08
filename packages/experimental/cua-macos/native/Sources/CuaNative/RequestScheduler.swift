@@ -15,6 +15,11 @@ import Dispatch
 
     func perform(cancellation: CancellationLatch, queueDeadline: ContinuousClock.Instant? = nil,
                  operation: @MainActor () async throws -> JSONValue) async throws -> JSONValue {
+        try await performTyped(cancellation: cancellation, queueDeadline: queueDeadline, operation: operation)
+    }
+
+    func performTyped<T: Sendable>(cancellation: CancellationLatch, queueDeadline: ContinuousClock.Instant? = nil,
+                                   operation: @MainActor () async throws -> T) async throws -> T {
         let id = UUID()
         let queued = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, any Error>) in

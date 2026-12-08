@@ -119,6 +119,16 @@ final class HeldInputs: @unchecked Sendable {
         }
     }
 
+    func hasSystemPointerHold(connection: UUID) -> Bool {
+        lock.withLock {
+            pressed.contains { press in
+                guard press.owner.connection == connection else { return false }
+                if case .systemPointer = press.mode { return true }
+                return false
+            }
+        }
+    }
+
     func systemButtonsHeld(by owner: Owner, in route: WindowRoute) -> [CGMouseButton] {
         lock.withLock {
             pressed.compactMap { press in
@@ -168,12 +178,13 @@ final class HeldInputs: @unchecked Sendable {
     }
 
     /// Create and post movement under the same lock as ownership and the saved release point.
+    /// When a system button is held by the same connection, moving into another authorized window supports cross-window drag.
     func moveSystem(owner: Owner, route: WindowRoute, screen: CGPoint, checkCancellation: () throws -> Void) throws {
         try lock.withLock {
             let press = pressed.first { if case .systemPointer = $0.mode { return true }; return false }
             let event: CGEvent
             if let press {
-                guard press.owner == owner, press.recipient == route.owner, press.mode.window == route.windowID,
+                guard press.owner.connection == owner.connection,
                       let button = press.mode.pointer else { throw Self.pointerBusy }
                 event = try SystemPointerInput.event(WindowPointerInput.dragged(button), source: nil, at: screen,
                     button: button, group: press.up.getIntegerValueField(.mouseEventNumber))
@@ -198,7 +209,7 @@ final class HeldInputs: @unchecked Sendable {
             record["mode"] = .string(system ? "system" : "application")
         case .windowPointer(let button, let window), .systemPointer(let button, let window):
             record["kind"] = .string("mouse")
-            record["button"] = .string(button == .left ? "left" : button == .right ? "right" : "middle")
+            record["button"] = .string(WindowPointerInput.buttonName(button))
             record["windowId"] = .string(String(window))
             if case .systemPointer = press.mode { record["mode"] = .string("system") }
             else { record["mode"] = .string("window") }

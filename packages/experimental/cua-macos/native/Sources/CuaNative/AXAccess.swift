@@ -1,4 +1,5 @@
 // Checked AX access and tree projection. Behavioral reference: native/upstream.json (MIT Cua Driver).
+import AppKit
 import Foundation
 import ApplicationServices
 import Darwin
@@ -17,6 +18,8 @@ struct AXProjection {
     let focusedWindowID: UInt32?
     let truncated: Bool
     let hasUnreadableElements: Bool
+    var incompleteParents: Set<AXUIElement> = []
+    var rootIncomplete: Bool = false
 }
 
 struct AXNodeObservation {
@@ -693,7 +696,9 @@ final class AXAccess {
         if error == .success { enabledProcesses.insert(key) }
     }
 
-    func project(identity: ProcessIdentity, windowID requested: UInt32?, maxElements: Int, maxDepth: Int, includeMenus: Bool = false, details: Bool = false, numbered: Bool = false) throws -> AXProjection {
+    func project(identity: ProcessIdentity, windowID requested: UInt32?, maxElements: Int, maxDepth: Int, includeMenus: Bool = false, details: Bool = false, numbered: Bool = false,
+                 includeElements: Bool = true, maxValueChars: Int? = nil, filter: AXTreeFilter = .none,
+                 subtreeRoot: (element: AXUIElement, label: String)? = nil) throws -> AXProjection {
         let app = AXUIElementCreateApplication(identity.pid)
         try enableAX(app, identity: identity)
         var budget = AXChildRecoveryBudget(maxElements: maxElements, timeout: timeout)
@@ -705,6 +710,18 @@ final class AXAccess {
             }) {
                 try childValues(value(), attribute: "AXChildren")
             }
+        }
+        if let subtreeRoot {
+            let focusedID = try? focusedWindowID(identity.pid)
+            let rootObservation = AXObservedChildren(entries: [subtreeRoot.element])
+            return try AXTreeProjection.project(roots: rootObservation, focusedWindowID: focusedID, windowScoped: requested != nil,
+                maxElements: maxElements, maxDepth: maxDepth, includeMenus: includeMenus, details: details, numbered: numbered,
+                includeElements: includeElements, maxValueChars: maxValueChars, filter: filter, subtreeRootLabel: subtreeRoot.label,
+                checkCancellation: { try self.cancellation.check() }, read: { element in
+                    try self.readNode(element, includeMenus: includeMenus, readChildren: { observation in
+                        try observedChildren(element, observation.attribute("AXChildren"))
+                    })
+                })
         }
         let appChildren = try observedChildren(app, attribute(app, "AXChildren"), duringDiscovery: true)
         var roots = appChildren.entries.compactMap { $0 }
@@ -776,12 +793,41 @@ final class AXAccess {
             elementLimitReached: appChildren.elementLimitReached)
         return try AXTreeProjection.project(roots: rootObservation, focusedWindowID: focusedID, windowScoped: requested != nil,
             maxElements: maxElements, maxDepth: maxDepth, includeMenus: includeMenus, details: details, numbered: numbered,
+            includeElements: includeElements, maxValueChars: maxValueChars, filter: filter,
             checkCancellation: { try self.cancellation.check() }, read: { element in
                 if let failure = rootDiscovery.invalidRoots[element] { throw failure }
                 return try self.readNode(element, includeMenus: includeMenus, readChildren: { observation in
                     try observedChildren(element, observation.attribute("AXChildren"))
                 })
             })
+    }
+
+    /// Read a single focused UI element directly via kAXFocusedUIElementAttribute without walking the tree.
+    func focusedElement(identity: ProcessIdentity, windowID requested: UInt32?) throws -> (element: AXUIElement, node: AXTextNode, windowID: UInt32?)? {
+        let app = AXUIElementCreateApplication(identity.pid)
+        try enableAX(app, identity: identity)
+        guard let focused = try element(app, kAXFocusedUIElementAttribute) else { return nil }
+        let resolvedWindowID: UInt32?
+        if let id = try? hoverWindowID(focused) {
+            resolvedWindowID = id
+        } else {
+            resolvedWindowID = try? enclosingWindow(focused).id
+        }
+        if let requested, let resolvedWindowID, resolvedWindowID != requested { return nil }
+        var read = try readNode(focused, includeMenus: false, readChildren: { _ in AXObservedChildren() }).text
+        if read.bounds == nil { read.bounds = try? bounds(focused) }
+        return (focused, read, resolvedWindowID ?? requested)
+    }
+
+    /// Hit-test a single element at window-relative coordinates without walking the tree.
+    func elementAtPoint(point: WindowPoint, in route: WindowRoute, deadline: ContinuousClock.Instant,
+                        isolation: isolated (any Actor)? = #isolation) async throws -> (element: AXUIElement, node: AXTextNode, windowID: UInt32)? {
+        let app = AXUIElementCreateApplication(route.owner.pid)
+        try enableAX(app, identity: route.owner)
+        guard let hit = try await hoverElement(at: point, in: route, deadline: deadline) else { return nil }
+        var read = try readNode(hit, includeMenus: false, readChildren: { _ in AXObservedChildren() }).text
+        if read.bounds == nil { read.bounds = try? bounds(hit) }
+        return (hit, read, route.windowID)
     }
 
     private func readNode(_ element: AXUIElement, includeMenus: Bool,
@@ -862,7 +908,8 @@ final class AXAccess {
                 throw Self.beforeInput("PANEL_NOT_READY", "File panel child window could not be identified.")
             }
             guard window.pid != owner.pid else { continue }
-            guard catalog.application(window.pid)?.bundleID == "com.apple.appkit.xpc.openAndSavePanelService" else {
+            let bundleID = catalog.application(window.pid)?.bundleID ?? NSRunningApplication(processIdentifier: window.pid)?.bundleIdentifier
+            guard bundleID == "com.apple.appkit.xpc.openAndSavePanelService" else {
                 throw Self.beforeInput("PANEL_NOT_READY", "File panel refers to an unsupported remote process.")
             }
             let process = try NativePlatform.identity(window.pid)

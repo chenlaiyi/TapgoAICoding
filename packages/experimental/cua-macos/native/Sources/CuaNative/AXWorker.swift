@@ -25,6 +25,9 @@ struct CaptureTarget: Sendable {
     let process: ProcessIdentity
     let window: WindowInfo
     let recovery: AXChildRecoveryBudget
+    var crop: WindowBounds? = nil
+    var showsCursor: Bool = false
+    var maxLongEdge: Int? = nil
 }
 struct ForegroundPlan: Sendable {
     let appHandle: String
@@ -56,6 +59,7 @@ struct PastePlan: Sendable {
     let readTimeout: Duration
     let maxElements: Int
     let maxDepth: Int
+    var useSystemInput: Bool = false
 }
 struct ApplicationLaunch: Sendable {
     let handle: String
@@ -67,7 +71,16 @@ private enum ApplicationTarget {
     case running(ProcessIdentity, JSONValue)
     case pending(InstalledApplication, JSONValue)
 }
-enum DriverOutcome: Sendable { case result(JSONValue), capture(CaptureTarget), foreground(ForegroundPlan), launch(ApplicationLaunch), paste(PastePlan), mouseMove(WindowRoute, WindowPoint), systemButtonDown(WindowRoute, CGMouseButton) }
+enum DriverOutcome: Sendable {
+    case result(JSONValue)
+    case capture(CaptureTarget)
+    case foreground(ForegroundPlan)
+    case launch(ApplicationLaunch)
+    case paste(PastePlan)
+    case mouseMove(WindowRoute, WindowPoint)
+    case systemButtonDown(WindowRoute, CGMouseButton)
+    case waitFor(AXWaitSpec)
+}
 
 actor AXWorker {
     nonisolated let executor = NativeSerialExecutor()
@@ -76,6 +89,8 @@ actor AXWorker {
     private var generation: UInt64 = 0
     private var targets: [String: ApplicationTarget] = [:]
     private var snapshots: [SnapshotScope: NativeSnapshot] = [:]
+    private var auxiliarySnapshots: [NativeSnapshot] = []
+    private var nextAuxiliaryElementIndex: Int = 100_000_000
     private var observedWindowBounds: [String: [UInt32: WindowBounds]] = [:]
     private let cancellation: CancellationLatch
     private let axTimeout: Float
@@ -131,13 +146,14 @@ actor AXWorker {
     }
     private func observeSession() -> Bool? {
         let state = sessionState()
-        if state != false { snapshots.removeAll(); observedWindowBounds.removeAll() }
+        if state != false { snapshots.removeAll(); auxiliarySnapshots.removeAll(); observedWindowBounds.removeAll() }
         return state
     }
     private func forget(_ handle: String) {
         hovers.removeValue(forKey: handle)
         targets.removeValue(forKey: handle)
         snapshots = snapshots.filter { $0.key.appHandle != handle }
+        auxiliarySnapshots.removeAll { $0.scope.appHandle == handle }
         observedWindowBounds.removeValue(forKey: handle)
     }
     private func runningSelection(_ handle: String) throws -> (identity: ProcessIdentity, authorization: JSONValue) {
@@ -180,20 +196,67 @@ actor AXWorker {
         if let windowID = scope.windowID { observedWindowBounds[scope.appHandle]?.removeValue(forKey: windowID) }
         else { observedWindowBounds.removeValue(forKey: scope.appHandle) }
     }
-    private func snapshot(_ handle: String, _ id: String) throws -> NativeSnapshot {
-        guard let result = snapshots.values.first(where: { $0.scope.appHandle == handle && $0.id == id }) else {
-            throw NativeFailure(code: "STALE_SNAPSHOT", message: "Snapshot expired; read fresh getAccessibilityTree")
-        }
-        return result
+    private func registerAuxiliary(handle: String, windowID: UInt32?, element: AXUIElement) throws -> (snapshotID: String, elementIndex: Int) {
+        let id = try identifier("aux")
+        nextAuxiliaryElementIndex += 1
+        let index = nextAuxiliaryElementIndex
+        let scope = SnapshotScope(appHandle: handle, windowID: windowID)
+        auxiliarySnapshots.append(NativeSnapshot(id: id, scope: scope, elements: [index: element], tree: nil))
+        if auxiliarySnapshots.count > 32 { auxiliarySnapshots.removeFirst(auxiliarySnapshots.count - 32) }
+        return (id, index)
     }
-    private func element(_ handle: String, _ params: RequestParameters) throws -> AXUIElement {
+    private func snapshot(_ handle: String, _ id: String) throws -> NativeSnapshot {
+        if let result = snapshots.values.first(where: { $0.scope.appHandle == handle && $0.id == id }) { return result }
+        if let result = auxiliarySnapshots.first(where: { $0.scope.appHandle == handle && $0.id == id }) { return result }
+        throw NativeFailure(code: "STALE_SNAPSHOT", message: "Snapshot expired; read fresh getAccessibilityTree")
+    }
+    private func element(_ handle: String, _ params: RequestParameters, key: String = "elementId") throws -> AXUIElement {
         if let windowID = try params.optionalWindowID() {
             _ = try NativePlatform.ownedWindow(validateIdentity(handle).pid, windowID)
         }
         let value = try snapshot(handle, params.string("snapshotId"))
-        let index = try params.elementIdIndex()
-        guard let element = value.elements[index] else { throw RequestParameters.invalid("elementId is absent from the selected snapshot") }
+        let index = try params.elementIdIndex(key)
+        guard let element = value.elements[index] else { throw RequestParameters.invalid("\(key) is absent from the selected snapshot") }
         return element
+    }
+    /// Resolve click point inside the window, falling back to the visible intersection center for partially clipped elements.
+    static func clickPoint(elementBounds: WindowBounds, windowBounds: WindowBounds) -> WindowPoint {
+        let centerX = elementBounds.x + elementBounds.width / 2 - windowBounds.x
+        let centerY = elementBounds.y + elementBounds.height / 2 - windowBounds.y
+        if centerX >= 0 && centerX < windowBounds.width && centerY >= 0 && centerY < windowBounds.height {
+            return WindowPoint(x: centerX, y: centerY)
+        }
+        let left = max(elementBounds.x, windowBounds.x)
+        let top = max(elementBounds.y, windowBounds.y)
+        let right = min(elementBounds.x + elementBounds.width, windowBounds.x + windowBounds.width)
+        let bottom = min(elementBounds.y + elementBounds.height, windowBounds.y + windowBounds.height)
+        if right > left && bottom > top {
+            return WindowPoint(x: (left + right) / 2 - windowBounds.x, y: (top + bottom) / 2 - windowBounds.y)
+        }
+        return WindowPoint(x: centerX, y: centerY)
+    }
+    /// Fast non-throwing check for whether activating this handle is already a no-op.
+    func isAlreadyFront(_ handle: String) -> Bool {
+        guard let identity = try? validateIdentity(handle), observeSession() == false else { return false }
+        return NativePlatform.frontPID() == identity.pid
+    }
+    /// Conservative fast check for whether show() on this target is already visibly satisfied on the current Space.
+    func isAlreadyVisibleForShow(_ params: RequestParameters) async -> Bool {
+        guard let handle = params.values["appHandle"]?.string,
+              let identity = try? validateIdentity(handle),
+              observeSession() == false, AXIsProcessTrusted() else { return false }
+        guard (try? await StageManagerShelf.current()) == nil else { return false }
+        if (try? ax().boolean(AXUIElementCreateApplication(identity.pid), "AXHidden")) == true { return false }
+        let requested = try? params.optionalWindowID()
+        let windows = NativePlatform.applicationWindows(identity.pid)
+        if let requested {
+            guard let info = windows.first(where: { $0.windowID == requested }),
+                  info.isOnScreen, info.onCurrentSpace == true else { return false }
+            let axWindow = try? ax().exposedWindows(identity.pid).first { $0.id == requested }?.element
+            if let axWindow, (try? ax().boolean(axWindow, "AXMinimized")) == true { return false }
+            return true
+        }
+        return windows.contains { $0.layer == 0 && $0.isOnScreen && $0.onCurrentSpace == true }
     }
     private func coordinateSnapshot(_ handle: String, _ params: RequestParameters, _ windowID: UInt32) throws {
         guard let id = try params.optionalString("snapshotId") else { return }
@@ -245,11 +308,20 @@ actor AXWorker {
         if method == "getCapabilities" {
             return .result(.object(["permissions": .object([
                 "accessibility": .bool(AXIsProcessTrusted()), "screenRecording": .bool(CGPreflightScreenCaptureAccess())]),
-                "sessionLocked": locked.map(JSONValue.bool) ?? .null]))
+                "sessionLocked": locked.map(JSONValue.bool) ?? .null,
+                "diagnostics": .object([
+                    "backgroundPointerRouting": .bool(PIDEventPoster.isBackgroundPointerRoutingAvailable),
+                    "privateEventPost": .bool(PIDEventPoster.isPrivatePostAvailable),
+                    "spaceInspection": .bool(WindowSpaces.isSpaceInspectionAvailable),
+                    "frontProcessInspection": .bool(WindowSpaces.isFrontProcessAvailable),
+                    "exactWindowFocus": .bool(ExactWindowFocus.isAvailable),
+                ])]))
         }
         if method == "listApps" {
+            let includeBackground = try params.optionalBoolean("includeBackground") ?? false
+            let source = includeBackground ? catalog.backgroundSelectableApplications : catalog.selectableApplications
             // listApps enumerates running applications only, so each entry reports its running state.
-            return .result(.array(catalog.selectableApplications.map { app in
+            return .result(.array(source.map { app in
                 var value = app.json.object ?? [:]
                 value["isRunning"] = .bool(true)
                 value["identity"] = app.identity.map(JSONValue.string) ?? .null
@@ -259,8 +331,12 @@ actor AXWorker {
         try NativePlatform.requireUnlocked(locked)
         if method == "getApp" {
             let selector = try params.string("selector")
-            let candidates = catalog.selectableApplications
-            let matches = installed.map { candidates.filter($0.matchesProcess) } ?? candidates.filter { $0.matches(selector) }
+            let regularCandidates = catalog.selectableApplications
+            var matches = installed.map { regularCandidates.filter($0.matchesProcess) } ?? regularCandidates.filter { $0.matches(selector) }
+            if matches.isEmpty {
+                let backgroundCandidates = catalog.backgroundSelectableApplications
+                matches = installed.map { backgroundCandidates.filter($0.matchesProcess) } ?? backgroundCandidates.filter { $0.matches(selector) }
+            }
             if matches.isEmpty, let installed {
                 let authorization = try ApplicationAuthorization.describeInstalled(installed)
                 let previous = targets.filter { if case .pending(let app, _) = $0.value { return app.path == installed.path }; return false }
@@ -316,13 +392,19 @@ actor AXWorker {
             // Remove closed window scopes using the current WindowServer identity set.
             let ids = Set(windows.map(\.windowID))
             snapshots = snapshots.filter { key, _ in key.appHandle != handle || (key.windowID.map { ids.contains($0) } ?? true) }
+            auxiliarySnapshots.removeAll { snap in snap.scope.appHandle == handle && (snap.scope.windowID.map { !ids.contains($0) } ?? false) }
             observedWindowBounds[handle] = observedWindowBounds[handle]?.filter { ids.contains($0.key) }
             return .result(.array(windows.map(\.json)))
         }
         var previousTree: AXTreeBaseline?
+        var resolvedSubtreeRoot: (element: AXUIElement, label: String)?
         if method == "getState" {
             let windowID = try params.optionalWindowID()
             let scope = SnapshotScope(appHandle: handle, windowID: windowID)
+            if let rootID = try params.optionalString("rootElementId") {
+                let rootElement = try element(handle, params, key: "rootElementId")
+                resolvedSubtreeRoot = (rootElement, rootID)
+            }
             previousTree = snapshots[scope]?.tree
             discardSnapshot(scope)
         }
@@ -341,13 +423,16 @@ actor AXWorker {
             let window = try params.optionalWindowID()
             if let window { _ = try NativePlatform.ownedWindow(identity.pid, window) }
             let options = try AXTreeReadOptions(params)
+            let includeElements = try params.optionalBoolean("includeElements") ?? true
             let showDiff = try params.optionalBoolean("showDiff") ?? false
             let numbered = showDiff || previousTree != nil
             var projection: AXProjection
             do {
                 projection = try ax().project(identity: identity, windowID: window,
                     maxElements: options.maxElements, maxDepth: options.maxDepth,
-                    includeMenus: options.includeMenus, details: options.details, numbered: numbered)
+                    includeMenus: options.includeMenus, details: options.details, numbered: numbered,
+                    includeElements: includeElements, maxValueChars: options.maxValueChars,
+                    filter: options.filter, subtreeRoot: resolvedSubtreeRoot)
             } catch let failure as NativeFailure {
                 throw Self.observationFailure(failure)
             }
@@ -377,6 +462,54 @@ actor AXWorker {
                 "windows": .array(observedWindows.map(\.json)), "truncated": .bool(projection.truncated)]
             if projection.hasUnreadableElements { state["hasUnreadableElements"] = .bool(true) }
             return .result(.object(state))
+        case "getFocusedElement":
+            let window = try params.optionalWindowID()
+            if let window { _ = try NativePlatform.ownedWindow(identity.pid, window) }
+            let maxValueChars = try params.optionalInteger("maxValueChars", in: 16...100_000)
+            let focused: (element: AXUIElement, node: AXTextNode, windowID: UInt32?)?
+            do { focused = try ax().focusedElement(identity: identity, windowID: window) }
+            catch let failure as NativeFailure { throw Self.observationFailure(failure) }
+            guard let focused else {
+                return .result(.object(["appHandle": .string(handle),
+                    "windowId": window.map { .string(String($0)) } ?? .null, "element": .null]))
+            }
+            let aux = try registerAuxiliary(handle: handle, windowID: focused.windowID, element: focused.element)
+            var node = focused.node
+            node.index = aux.elementIndex
+            return .result(.object([
+                "appHandle": .string(handle),
+                "windowId": focused.windowID.map { .string(String($0)) } ?? .null,
+                "snapshotId": .string(aux.snapshotID),
+                "elementId": .string(String(aux.elementIndex)),
+                "element": AXTreeProjection.elementJSON(index: aux.elementIndex, node: node),
+                "line": .string(AXTextFormatter.line(node, level: 0, details: true, maxValueChars: maxValueChars)),
+            ]))
+        case "getElementAtPoint":
+            let id = try params.windowID()
+            let point = try params.point()
+            let maxValueChars = try params.optionalInteger("maxValueChars", in: 16...100_000)
+            let window = try observedCoordinateWindow(handle, identity, id, budget: &recovery).window
+            let route = WindowRoute(owner: identity, windowID: id, bounds: window.bounds)
+            try WindowPointerInput.validate(point, in: route)
+            let hit: (element: AXUIElement, node: AXTextNode, windowID: UInt32)?
+            do { hit = try await ax().elementAtPoint(point: point, in: route, deadline: deadline) }
+            catch let failure as NativeFailure { throw Self.observationFailure(failure) }
+            guard let hit else {
+                return .result(.object(["appHandle": .string(handle), "windowId": .string(String(id)), "element": .null]))
+            }
+            let aux = try registerAuxiliary(handle: handle, windowID: hit.windowID, element: hit.element)
+            var node = hit.node
+            node.index = aux.elementIndex
+            return .result(.object([
+                "appHandle": .string(handle),
+                "windowId": .string(String(hit.windowID)),
+                "snapshotId": .string(aux.snapshotID),
+                "elementId": .string(String(aux.elementIndex)),
+                "element": AXTreeProjection.elementJSON(index: aux.elementIndex, node: node),
+                "line": .string(AXTextFormatter.line(node, level: 0, details: true, maxValueChars: maxValueChars)),
+            ]))
+        case "waitFor":
+            return .waitFor(try prepareWaitFor(handle: handle, identity: identity, params: params))
         case "screenshot":
             trace?.mark("screen-permission.begin")
             try NativePlatform.requireScreenRecording()
@@ -384,14 +517,35 @@ actor AXWorker {
             trace?.mark("geometry.before.begin")
             let window = try ax().coordinateWindow(identity, params.windowID(), budget: &recovery, trace: trace).window
             trace?.mark("geometry.before.end")
-            return .capture(CaptureTarget(appHandle: handle, process: identity, window: window, recovery: recovery))
+            let rawCrop = try params.optionalRect("rect")
+            var crop: WindowBounds?
+            if let rect = rawCrop {
+                guard rect.x >= -0.5, rect.y >= -0.5,
+                      rect.x + rect.width <= window.bounds.width + 0.5,
+                      rect.y + rect.height <= window.bounds.height + 0.5 else {
+                    throw RequestParameters.invalid("Screenshot rect must lie within the target window bounds")
+                }
+                let x = max(0, rect.x)
+                let y = max(0, rect.y)
+                let width = min(rect.width, window.bounds.width - x)
+                let height = min(rect.height, window.bounds.height - y)
+                guard width > 0, height > 0 else {
+                    throw RequestParameters.invalid("Screenshot rect must have positive intersection with the window")
+                }
+                crop = WindowBounds(x: x, y: y, width: width, height: height)
+            }
+            let showsCursor = try params.optionalBoolean("showsCursor") ?? false
+            let maxLongEdge = try params.optionalInteger("maxLongEdge", in: 64...8192)
+            return .capture(CaptureTarget(appHandle: handle, process: identity, window: window, recovery: recovery,
+                                          crop: crop, showsCursor: showsCursor, maxLongEdge: maxLongEdge))
         case "listActions":
             return .result(.array(try ax().listActions(element(handle, params)).map { .string($0) }))
         case "paste":
             return .paste(PastePlan(handle: handle, text: try params.string("text"), format: try params.optionalString("format") ?? "text",
                                    maxBytes: try params.integer("maxClipboardBytes", in: 1024...Int.max),
                                    readTimeout: .milliseconds(try params.integer("pasteReadTimeoutMs", in: 1...2147483647)),
-                                   maxElements: try params.integer("maxElements", in: NativeProtocol.elementRange), maxDepth: try params.integer("maxDepth", in: NativeProtocol.depthRange)))
+                                   maxElements: try params.integer("maxElements", in: NativeProtocol.elementRange), maxDepth: try params.integer("maxDepth", in: NativeProtocol.depthRange),
+                                   useSystemInput: try params.optionalBoolean("useSystemInput") ?? false))
         case "sendKeyEvent":
             let system = try params.optionalBoolean("useSystemInput") ?? false
             try inputs().0.keyDown(params.string("key"), app: handle, useSystemInput: system) {
@@ -399,11 +553,20 @@ actor AXWorker {
                 return try ax().keyboardRecipient(identity, catalog: catalog, budget: &recovery)
             }
         case "typeText", "pressKey":
-            let system = try method == "pressKey" && (params.optionalBoolean("useSystemInput") ?? false)
-            let recipient = system ? identity : try ax().keyboardRecipient(identity, catalog: catalog, budget: &recovery)
-            try NativePlatform.verify(recipient)
-            if method == "typeText" { try inputs().0.typeText(params.string("text"), to: recipient.pid) }
-            else { try inputs().0.pressKey(params.string("key"), modifiers: params.modifiers(), to: recipient.pid, useSystemInput: system) }
+            let requestedSystem = try params.optionalBoolean("useSystemInput") ?? false
+            if method == "typeText" {
+                let recipient = requestedSystem ? identity : try ax().keyboardRecipient(identity, catalog: catalog, budget: &recovery)
+                try NativePlatform.verify(recipient)
+                try await inputs().0.typeTextAsync(params.string("text"), to: recipient.pid, useSystemInput: requestedSystem)
+            } else {
+                let key = try params.string("key")
+                let system = requestedSystem || KeyboardInput.isMediaKey(key)
+                let repeatCount = try params.optionalInteger("repeat", in: 1...50) ?? 1
+                let recipient = system ? identity : try ax().keyboardRecipient(identity, catalog: catalog, budget: &recovery)
+                try NativePlatform.verify(recipient)
+                try await inputs().0.pressKeyAsync(key, modifiers: params.modifiers(), to: recipient.pid,
+                                                   useSystemInput: system, repeatCount: repeatCount)
+            }
         case "setValue": try ax().setAttribute(element(handle, params), "AXValue", params.values["value"])
         case "performAction":
             try ax().performAction(element(handle, params), action: params.string("action"), argument: params.values["argument"])
@@ -437,8 +600,10 @@ actor AXWorker {
             let useSystemInput = try params.optionalBoolean("useSystemInput") ?? false
             let holdMs = params.contains("holdMs") ? try params.integer("holdMs", in: 0...maxClickHoldMs) : nil
             let button = try params.optionalString("mouseButton") ?? "left"
-            let count = params.contains("clickCount") ? try params.integer("clickCount", in: 1...2) : 1
-            guard button == "left" || (["right", "middle"].contains(button) && count == 1) else { throw RequestParameters.invalid("Unsupported mouse button or click count") }
+            let count = params.contains("clickCount") ? try params.integer("clickCount", in: 1...3) : 1
+            guard button == "left" || (["right", "middle", "back", "forward"].contains(button) && count == 1) else {
+                throw RequestParameters.invalid("Unsupported mouse button or click count")
+            }
             let modifiers = try params.modifiers()
             let window: WindowInfo
             let point: WindowPoint
@@ -461,7 +626,7 @@ actor AXWorker {
                 elementWindow = enclosing.element
                 guard let bounds = try ax().bounds(selected), bounds.width > 0, bounds.height > 0 else { throw NativeFailure(code: "NATIVE_ERROR", message: "Element has no pointer bounds") }
                 window = try WindowGeometry.resolve(owner: identity, windowID: enclosing.id) { try ax().bounds(enclosing.element) }
-                point = WindowPoint(x: bounds.x + bounds.width / 2 - window.bounds.x, y: bounds.y + bounds.height / 2 - window.bounds.y)
+                point = Self.clickPoint(elementBounds: bounds, windowBounds: window.bounds)
             } else {
                 let id = try params.windowID()
                 try coordinateSnapshot(handle, params, id)
@@ -495,28 +660,169 @@ actor AXWorker {
             let window = try observedCoordinateWindow(handle, identity, id, budget: &recovery).window
             let route = WindowRoute(owner: identity, windowID: id, bounds: window.bounds)
             if method == "scroll" {
-                let dx = params.contains("deltaLinesX") ? try params.integer("deltaLinesX", in: -10...10) : 0
-                let dy = params.contains("deltaLinesY") ? try params.integer("deltaLinesY", in: -10...10) : 0
-                try inputs().1.scroll(in: route, at: params.point(), deltaLinesX: Int32(dx), deltaLinesY: Int32(dy))
+                let unit = try params.optionalString("unit") ?? "line"
+                let dx: Int
+                let dy: Int
+                if unit == "pixel" {
+                    dx = try params.optionalInteger("deltaPixelsX", in: -5000...5000) ?? (params.optionalInteger("deltaLinesX", in: -100...100) ?? 0)
+                    dy = try params.optionalInteger("deltaPixelsY", in: -5000...5000) ?? (params.optionalInteger("deltaLinesY", in: -100...100) ?? 0)
+                } else {
+                    dx = try params.optionalInteger("deltaLinesX", in: -100...100) ?? 0
+                    dy = try params.optionalInteger("deltaLinesY", in: -100...100) ?? 0
+                }
+                try await inputs().1.scroll(in: route, at: params.point(), deltaLinesX: Int32(dx), deltaLinesY: Int32(dy),
+                                            unit: unit, modifiers: params.modifiers(),
+                                            useSystemInput: params.optionalBoolean("useSystemInput") ?? false)
             } else {
+                let waypoints = try params.optionalWaypoints()
+                let targetWindowID = try params.optionalWindowID("targetWindowId")
+                let targetAppHandle = try params.optionalString("targetAppHandle")
+                var targetRoute: WindowRoute?
+                var system = try params.optionalBoolean("useSystemInput") ?? false
+                if targetWindowID != nil || targetAppHandle != nil {
+                    guard let destWindowID = targetWindowID else {
+                        throw RequestParameters.invalid("Cross-window drag requires targetWindowId")
+                    }
+                    let destHandle = targetAppHandle ?? handle
+                    let destIdentity = try validateIdentity(destHandle)
+                    let destWindow = try observedCoordinateWindow(destHandle, destIdentity, destWindowID, budget: &recovery).window
+                    targetRoute = WindowRoute(owner: destIdentity, windowID: destWindowID, bounds: destWindow.bounds)
+                    system = true
+                }
                 try await inputs().1.drag(in: route, from: params.point("fromX", "fromY"), to: params.point("toX", "toY"),
                     durationMs: params.integer("durationMs", in: 1...5000), steps: params.integer("steps", in: 1...240),
                     button: params.optionalString("mouseButton") ?? "left", modifiers: params.modifiers(),
-                    useSystemInput: params.optionalBoolean("useSystemInput") ?? false)
+                    useSystemInput: system, waypoints: waypoints, targetRoute: targetRoute)
             }
+        case "gesture":
+            let id = try params.windowID()
+            try coordinateSnapshot(handle, params, id)
+            let window = try observedCoordinateWindow(handle, identity, id, budget: &recovery).window
+            let route = WindowRoute(owner: identity, windowID: id, bounds: window.bounds)
+            try await inputs().1.gesture(in: route, at: params.point(), kind: params.string("kind"),
+                                         magnification: params.optionalNumber("magnification"),
+                                         rotation: params.optionalNumber("rotation"),
+                                         direction: params.optionalString("direction"),
+                                         useSystemInput: params.optionalBoolean("useSystemInput") ?? false)
+        case "batch":
+            return .result(try await executeBatch(handle: handle, params: params, deadline: deadline, catalog: catalog))
         default: throw NativeFailure(code: "UNSUPPORTED", message: method)
         }
         return .result(Self.actionResult)
     }
 
+    private func prepareWaitFor(handle: String, identity: ProcessIdentity, params: RequestParameters) throws -> AXWaitSpec {
+        let event = try params.string("event")
+        guard AXWaitObserver.supportedEvents.contains(event) else {
+            throw RequestParameters.invalid("Unsupported waitFor event: \(event)")
+        }
+        let windowID = try params.optionalWindowID()
+        let titleContains = try params.optionalString("titleContains")
+        let timeoutMs = try params.optionalInteger("timeoutMs", in: 50...30_000) ?? 5000
+        let targetElement: AXUIElement?
+        if params.contains("elementId") {
+            targetElement = try element(handle, params)
+        } else if let windowID {
+            var recovery = AXChildRecoveryBudget(maxElements: NativeProtocol.elementRange.upperBound, timeout: axTimeout)
+            targetElement = try? ax().windowElement(windowID, owner: identity, budget: &recovery, requireComplete: false)
+        } else {
+            targetElement = nil
+        }
+        return AXWaitSpec(identity: identity, event: event, windowID: windowID,
+                          targetElement: targetElement, titleContains: titleContains, timeoutMs: timeoutMs)
+    }
+
+    private static let batchAllowedOps: Set<String> = [
+        "pressKey", "typeText", "click", "scroll", "invoke", "setValue", "selectText", "waitFor", "sleep",
+    ]
+    private static let batchKeyboardOps: Set<String> = ["pressKey", "typeText"]
+
+    private func executeBatch(handle: String, params: RequestParameters, deadline: ContinuousClock.Instant,
+                              catalog: ApplicationCatalogSnapshot) async throws -> JSONValue {
+        let rawSteps = try params.array("steps")
+        guard !rawSteps.isEmpty, rawSteps.count <= 20 else {
+            throw RequestParameters.invalid("batch steps must contain 1...20 entries")
+        }
+        let stopOnError = try params.optionalBoolean("stopOnError") ?? true
+        let inheritedWindow = params.values["windowId"]
+        let inheritedSnapshot = params.values["snapshotId"]
+        var results: [JSONValue] = []
+        var completed = 0
+        var dispatched = false
+        for (index, rawStep) in rawSteps.enumerated() {
+            try cancellation.check()
+            guard var stepObject = rawStep.object, let op = stepObject["op"]?.string else {
+                throw RequestParameters.invalid("Batch step \(index) must be an object with string op")
+            }
+            guard Self.batchAllowedOps.contains(op) else {
+                throw RequestParameters.invalid("Unsupported batch step op: \(op)")
+            }
+            stepObject.removeValue(forKey: "op")
+            do {
+                let stepResult: JSONValue
+                if op == "sleep" {
+                    guard Set(stepObject.keys) == ["ms"], let rawMs = stepObject["ms"]?.number, rawMs.isFinite,
+                          rawMs.rounded(.towardZero) == rawMs, rawMs >= 1, rawMs <= 5000 else {
+                        throw RequestParameters.invalid("sleep step requires integer ms in 1...5000")
+                    }
+                    try await Task.sleep(for: .milliseconds(Int(rawMs)))
+                    stepResult = .object(["sleptMs": .number(rawMs)])
+                } else {
+                    if stepObject["appHandle"] == nil { stepObject["appHandle"] = .string(handle) }
+                    if stepObject["windowId"] == nil, let inheritedWindow, !Self.batchKeyboardOps.contains(op) {
+                        stepObject["windowId"] = inheritedWindow
+                    }
+                    if stepObject["snapshotId"] == nil, let inheritedSnapshot,
+                       ["click", "scroll", "invoke", "setValue", "selectText", "waitFor"].contains(op) {
+                        stepObject["snapshotId"] = inheritedSnapshot
+                    }
+                    let stepParams = try RequestParameters(method: op, values: stepObject)
+                    let outcome = try await execute(op, deadline: deadline, params: stepParams, catalog: catalog)
+                    switch outcome {
+                    case .result(let value):
+                        stepResult = value
+                        if value["dispatched"] == .bool(true) { dispatched = true }
+                    case .waitFor(let spec):
+                        stepResult = try await AXWaitObserver.wait(spec, cancellation: cancellation)
+                    default:
+                        throw NativeFailure(code: "UNSUPPORTED", message: "Batch step \(op) produced an unsupported outcome")
+                    }
+                }
+                completed += 1
+                results.append(.object(["index": .number(Double(index)), "op": .string(op), "ok": .bool(true), "result": stepResult]))
+            } catch let failure as NativeFailure {
+                if failure.code == "NATIVE_CANCELLED" || failure.code == "NATIVE_TIMEOUT" { throw failure }
+                let errorRecord = JSONValue.object(["index": .number(Double(index)), "op": .string(op),
+                                                    "code": .string(failure.code), "message": .string(failure.message)])
+                results.append(.object(["index": .number(Double(index)), "op": .string(op), "ok": .bool(false), "error": errorRecord]))
+                if stopOnError {
+                    return .object(["completed": .number(Double(completed)), "total": .number(Double(rawSteps.count)),
+                                    "dispatched": .bool(dispatched), "results": .array(results), "error": errorRecord])
+                }
+            }
+        }
+        return .object(["completed": .number(Double(completed)), "total": .number(Double(rawSteps.count)),
+                        "dispatched": .bool(dispatched), "results": .array(results)])
+    }
+
     func performPaste(_ plan: PastePlan, beforeDispatch: @MainActor @Sendable () throws -> Void) async throws {
         let identity = try validateIdentity(plan.handle)
-        let command = try ax().pasteCommand(identity.pid, maxElements: plan.maxElements, maxDepth: plan.maxDepth)
+        let command: AXUIElement?
+        do {
+            command = try ax().pasteCommand(identity.pid, maxElements: plan.maxElements, maxDepth: plan.maxDepth)
+        } catch let failure as NativeFailure where plan.useSystemInput && failure.code == "UNSUPPORTED" {
+            command = nil
+        }
         try await beforeDispatch()
         try cancellation.check()
         _ = try validateIdentity(plan.handle)
         try NativePlatform.requireUnlocked(observeSession())
-        try ax().perform(command, "AXPress")
+        if let command {
+            try ax().perform(command, "AXPress")
+        } else {
+            // Fallback for apps without a standard AXMenuBar Paste item (e.g. Electron/custom UI) when system input is authorized.
+            try await inputs().0.pressKeyAsync("v", modifiers: ["cmd"], to: identity.pid, useSystemInput: true)
+        }
     }
 
     private static let ambiguousApplication = NativeFailure(code: "AMBIGUOUS_APP", message: "Select an exact PID from listApps")
@@ -568,7 +874,7 @@ actor AXWorker {
         return ForegroundObservation(frontPID: NativePlatform.frontPID(), focusedWindowID: try ax().focusedWindowID(plan.identity.pid),
                                      frontWindowID: top?.windowID, frontWindowPID: top?.pid)
     }
-    func finishCapture(_ target: CaptureTarget, image: CapturedPNG, trace: ScreenshotTrace? = nil) throws -> JSONValue {
+    func finishCapture(_ target: CaptureTarget, image: CapturedPNG, trace: ScreenshotTrace? = nil) async throws -> JSONValue {
         trace?.mark("postflight.begin")
         try cancellation.check()
         let identity = try validateIdentity(target.appHandle)
@@ -582,18 +888,20 @@ actor AXWorker {
         guard after.bounds == target.window.bounds else { throw NativeFailure(code: "WINDOW_CHANGED", message: "Window moved or resized during capture; observe again") }
         observedWindowBounds[target.appHandle, default: [:]][after.windowID] = after.bounds
         trace?.mark("base64.begin")
-        let encoded = image.bytes.base64EncodedString()
+        let encoded = await Task.detached(priority: .userInitiated) { image.bytes.base64EncodedString() }.value
         trace?.mark("base64.end")
         trace?.mark("postflight.end")
-        return .object(["mimeType": .string("image/png"), "data": .string(encoded),
+        var result: [String: JSONValue] = ["mimeType": .string("image/png"), "data": .string(encoded),
             "pixelWidth": .number(Double(image.width)), "pixelHeight": .number(Double(image.height)), "bounds": after.bounds.json,
-            "coordinateSpace": .string("window-points"), "windowId": .string(String(after.windowID))])
+            "coordinateSpace": .string("window-points"), "windowId": .string(String(after.windowID))]
+        if let crop = target.crop { result["cropBounds"] = crop.json }
+        return .object(result)
     }
     static func mouseMoveResult(route: String, pointerMoved: Bool) -> JSONValue {
         .object(["dispatched": .bool(true), "hoverRoute": .string(route), "systemPointerMoved": .bool(pointerMoved)])
     }
     func shutdown() {
-        closed = true; snapshots.removeAll(); observedWindowBounds.removeAll(); targets.removeAll(); hovers.removeAll()
+        closed = true; snapshots.removeAll(); auxiliarySnapshots.removeAll(); observedWindowBounds.removeAll(); targets.removeAll(); hovers.removeAll()
         access = nil; keyboard = nil; pointer = nil
     }
 }

@@ -4,12 +4,12 @@ import type { CuaApi, CuaApp, CuaSurface, CuaWindow } from '@deepseek-ai/dsh-cua
 import { COMMON_GUIDANCE, PLATFORM_INPUT_NOTES, withHeldInputGuidance, withSystemInputGuidance } from '@deepseek-ai/dsh-cua/guidance'
 import { GUIDANCE, macosGuidance, PLATFORM_GUIDANCE, PROGRAM_GUIDANCE } from '../src/guidance.ts'
 
-const apiNames: Array<keyof CuaApi> = ['getCapabilities', 'listApps', 'findApps', 'getState', 'getApp']
+const apiNames: Array<keyof CuaApi> = ['getCapabilities', 'getDisplays', 'getClipboard', 'setClipboard', 'listApps', 'findApps', 'getState', 'getApp']
 const accessibilityNames: Array<Exclude<keyof CuaSurface, 'sendKeyEvent'>> = [
-  'getAccessibilityTree', 'listActions', 'getActionSchema', 'invoke', 'performAction', 'setValue', 'selectText',
+  'getAccessibilityTree', 'getFocusedElement', 'waitFor', 'batch', 'listActions', 'getActionSchema', 'invoke', 'performAction', 'setValue', 'selectText',
 ]
 const appNames: Array<keyof CuaApp> = ['appHandle', 'launch', 'activate', 'getWindows', 'getWindow']
-const windowNames: Array<keyof CuaWindow> = ['windowId', 'getScreenshot', 'mouseMove', 'toggleMouse', 'click', 'scroll', 'drag']
+const windowNames: Array<keyof CuaWindow> = ['windowId', 'getScreenshot', 'getElementAtPoint', 'mouseMove', 'toggleMouse', 'click', 'scroll', 'drag', 'gesture']
 const getActionSchemaLine = '- getActionSchema(action: string) -> JSON Schema — query the parameter schema for an action.'
 
 it('keeps file-tool instructions in PTC and limits the program guidance to available bindings', () => {
@@ -25,7 +25,7 @@ it('places observation chapters before simulated input with screenshots in their
   for (const catalog of [COMMON_GUIDANCE, GUIDANCE, PROGRAM_GUIDANCE]) {
     expect(catalog.match(/^## .+$/gm)).toEqual(['## Accessibility tree', '## Screenshots', '## Simulated mouse', '## Simulated keyboard'])
     const screenshots = catalog.slice(catalog.indexOf('## Screenshots'), catalog.indexOf('## Simulated mouse'))
-    expect(screenshots).toContain('- getScreenshot() -> Image')
+    expect(screenshots).toContain('- getScreenshot(')
     expect(catalog.slice(catalog.indexOf('## Simulated mouse'))).not.toContain('- getScreenshot(')
   }
 })
@@ -94,7 +94,7 @@ it('documents explicit mouse-button events immediately after mouseMove', () => {
   const lines = COMMON_GUIDANCE.split('\n')
   const index = lines.findIndex(line => line.startsWith('- toggleMouse('))
   expect(lines[index - 1]).toMatch(/^- mouseMove\(/)
-  expect(lines[index]).toBe("- toggleMouse(mouseButton: 'left' | 'right' | 'middle', direction: 'down' | 'up') -> ActionResult — press or release the specified mouse button at the current pointer position without moving it. No coordinates are accepted. Send 'up' to release a held button immediately.")
+  expect(lines[index]).toBe("- toggleMouse(mouseButton: 'left' | 'right' | 'middle' | 'back' | 'forward', direction: 'down' | 'up') -> ActionResult — press or release the specified mouse button at the current pointer position without moving it. No coordinates are accepted. Send 'up' to release a held button immediately.")
   expect(index).toBeGreaterThan(lines.indexOf('## Simulated mouse'))
   expect(index).toBeLessThan(lines.indexOf('## Simulated keyboard'))
 })
@@ -118,8 +118,8 @@ it('enumerates every public method once in its catalog entry', () => {
   for (const catalog of [COMMON_GUIDANCE, GUIDANCE, PROGRAM_GUIDANCE]) {
     for (const signature of signatures) expect(catalog.split('\n').filter(line => line.startsWith(`- ${signature}`))).toHaveLength(1)
   }
-  expect(signatures).toHaveLength(28)
-  expect(new Set(signatures.map(signature => signature.slice(signature.indexOf('.') + 1, -1))).size).toBe(27)
+  expect(signatures).toHaveLength(36)
+  expect(new Set(signatures.map(signature => signature.slice(signature.indexOf('.') + 1, -1))).size).toBe(35)
   expect(COMMON_GUIDANCE).toContain('app.appHandle')
   expect(COMMON_GUIDANCE).toContain('window.windowId')
 })
@@ -148,17 +148,17 @@ it('inlines capability, window, restoration, and mouse-move return records', () 
   for (const name of ['cua.getCapabilities', 'cua.getState', 'app.getWindows', 'app.show', 'window.show', 'mouseMove']) {
     expect(lines.find(line => line.startsWith(`- ${name}(`))).toMatch(/ -> \(?\{ /)
   }
-  expect(COMMON_GUIDANCE).toContain("{ platform: string, permissions: { accessibility: boolean, screenRecording: boolean }, appLevelAccessibility: boolean, systemInput: boolean, keyboard: ('app' | 'window')[], sessionLocked: boolean | null, methods: string[], coordinateSpace: 'screenshot-pixels', browser: false }")
-  expect(COMMON_GUIDANCE).toContain('getScreenshot() -> Image')
-  expect(COMMON_GUIDANCE).toContain('bounds: { x: number, y: number, width: number, height: number }, isOnScreen: boolean, onCurrentSpace: boolean | null')
+  expect(COMMON_GUIDANCE).toContain("{ platform: string, permissions: { accessibility: boolean, screenRecording: boolean }, appLevelAccessibility: boolean, systemInput: boolean, keyboard: ('app' | 'window')[], sessionLocked: boolean | null, methods: string[], coordinateSpace: 'screenshot-pixels', browser: false, diagnostics?: Record<string, boolean> }")
+  expect(COMMON_GUIDANCE).toContain('getScreenshot(options?: { rect?: { x: number, y: number, width: number, height: number }, relative?: boolean, showsCursor?: boolean }) -> Image')
+  expect(COMMON_GUIDANCE).toContain('bounds: { x: number, y: number, width: number, height: number }, isOnScreen: boolean, onCurrentSpace: boolean | null, layer?: number, displayId?: string, scaleFactor?: number')
 })
 
 it('reuses CuaAppInfo for running and discoverable application rows', () => {
   const lines = COMMON_GUIDANCE.split('\n')
   const entry = (name: string) => lines.find(line => line.startsWith(`- ${name}(`))
-  const definition = 'CuaAppInfo = { id: string, displayName: string, identity: string | null, isRunning: boolean, pid?: number }'
+  const definition = 'CuaAppInfo = { id: string, displayName: string, identity: string | null, isRunning: boolean, pid?: number, isBackground?: boolean }'
   expect(COMMON_GUIDANCE).toContain(`${definition}. Pass id unchanged to cua.getApp.`)
-  expect(entry('cua.listApps')).toBe('- cua.listApps() -> CuaAppInfo[] — list running applications exposed by the provider.')
+  expect(entry('cua.listApps')).toContain('- cua.listApps(options?: { includeBackground?: boolean }) -> CuaAppInfo[] — list running applications exposed by the provider')
   expect(entry('cua.findApps')).toContain('- cua.findApps(query: string | null) -> CuaAppInfo[] — query is a partial-match search string for discoverable applications, including stopped apps.')
   expect(entry('cua.findApps')).toContain('Pass an empty string or null to list all discoverable apps without a match-count limit.')
   expect(entry('cua.getState')).toBe('- cua.getState() -> { apps: CuaAppInfo[], browsers: [] } — return the running application list from listApps(), together with an empty browser list.')
@@ -179,7 +179,7 @@ it('names accessibility operations without AX abbreviations in shared guidance',
 it('documents shared types while leaving Modifier members platform-defined', () => {
   const signatures = COMMON_GUIDANCE.split('\n').filter(line => line.startsWith('- ')).map(line => line.split(' — ')[0]).join('\n')
   const names = signatures.replace(/'[^']*'/g, '').match(/\b[A-Z][A-Za-z0-9_]*\b/g) ?? []
-  expect([...new Set(names)].sort()).toEqual(['ActionResult', 'App', 'CuaAppInfo', 'Image', 'JSON', 'JsonValue', 'Modifier', 'Schema', 'Window'])
+  expect([...new Set(names)].sort()).toEqual(['ActionResult', 'App', 'CuaAppInfo', 'Image', 'JSON', 'JsonValue', 'Modifier', 'Record', 'Schema', 'Window'])
   expect(COMMON_GUIDANCE).toContain('ActionResult = { dispatched: boolean, foregroundChanged?: boolean | null }')
   expect(COMMON_GUIDANCE).toContain('JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }')
   expect(COMMON_GUIDANCE).toContain('App is the application object with readonly app.appHandle: string (opaque) and the methods listed below for app level')
@@ -194,7 +194,7 @@ it('references Modifier without defining its members in shared guidance', () => 
     expect(entry).toContain('modifiers?: Modifier[]')
     expect(entry).not.toContain('members of Modifier')
   }
-  expect(PLATFORM_GUIDANCE).toContain('pressKey, click, and drag accept command, control (or ctrl), option (or alt), shift, and fn. pressKey also accepts cmd for command.')
+  expect(PLATFORM_GUIDANCE).toContain('pressKey, click, scroll, and drag accept command (or cmd), control (or ctrl), option (or alt), shift, and fn.')
   expect(COMMON_GUIDANCE).toContain('\n\nSupported modifier names depend on the platform and the operation; see the platform guidance.\n\n')
   expect(COMMON_GUIDANCE).not.toMatch(/(?:type|enum) Modifier\b|Modifier\s*=/)
   expect(COMMON_GUIDANCE).not.toContain('Supported modifiers:')
@@ -253,11 +253,11 @@ it('omits stale names and unrelated operations', () => {
   for (const stale of ['getAXState', 'emit', 'disableDiffing', 'performSecondaryAction', 'hover(', 'keyChord', 'window.typeText', 'window.pressKey', 'elementIndex', 'verified: false', 'browser tabs']) expect(GUIDANCE).not.toContain(stale)
 })
 
-it('adds system-input selection to exactly the six supported methods', () => {
+it('adds system-input selection to all ten supported methods', () => {
   const catalog = withSystemInputGuidance(PROGRAM_GUIDANCE)
   const selected = catalog.split('\n').filter(line => line.startsWith('- ') && line.split(' -> ')[0]?.includes('useSystemInput'))
     .map(line => line.slice(2, line.indexOf('(')))
-  expect(selected).toEqual(['mouseMove', 'toggleMouse', 'click', 'drag', 'pressKey', 'sendKeyEvent'])
+  expect(selected).toEqual(['mouseMove', 'toggleMouse', 'click', 'scroll', 'drag', 'gesture', 'typeText', 'paste', 'pressKey', 'sendKeyEvent'])
 })
 
 it('includes the approval rules for a provider with its own guidance', () => {

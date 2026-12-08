@@ -52,6 +52,12 @@ export class CuaPermissionStore {
   private memory: PermissionState
   private readonly pending = new Set<Promise<unknown>>()
   private tail: Promise<void> = Promise.resolve()
+  private cachedSpec: { directory: string; spec: ReturnType<typeof createDomainSpec> } | undefined
+  private readBatchInFlight = false
+  private queuedReads: Array<{
+    signal: AbortSignal
+    settle: (outcome: { ok: true; state: PermissionState } | { ok: false; error: unknown }) => void
+  }> = []
   /**
    * @param ctx Provider context with optional profile and domain storage services.
    * @param legacy Grants imported on the first access to this profile's store.
@@ -63,6 +69,22 @@ export class CuaPermissionStore {
   }
   /** Whether this composition can retain application and session grants across restarts. */
   get persistent(): boolean { return this.directory !== undefined && this.ctx.get('storageDomain') !== undefined }
+
+  /**
+   * Read fresh authoritative state, coalescing concurrent read-only callers that wait for the next locked load.
+   * @param signal Cancellation while waiting; admitted readers run after fresh state is loaded.
+   * @param reader Pure or async projection over the loaded permission state.
+   * @returns The reader's result computed from a linearizable post-call snapshot.
+   */
+  readState<T>(signal: AbortSignal, reader: (state: PermissionState) => T | Promise<T>): Promise<T> {
+    if (this.directory === undefined) {
+      return this.withState(signal, ({ state: current }) => reader(current))
+    }
+    const pending = this.loadBatchedState(signal).then(current => reader(current))
+    this.pending.add(pending)
+    void pending.finally(() => { this.pending.delete(pending) }).catch(() => {})
+    return pending
+  }
 
   /**
    * Serialize a read, write, or authorized dispatch against all other users of this profile.
@@ -98,6 +120,63 @@ export class CuaPermissionStore {
   /** Join accepted operations before withdrawing this provider. */
   async drain(): Promise<void> { await Promise.allSettled(this.pending) }
 
+  private async loadBatchedState(signal: AbortSignal): Promise<PermissionState> {
+    signal.throwIfAborted()
+    const outcome = await new Promise<{ ok: true; state: PermissionState } | { ok: false; error: unknown }>((resolve) => {
+      const entry = { signal, settle: resolve }
+      const onAbort = () => {
+        const index = this.queuedReads.indexOf(entry)
+        if (index !== -1) this.queuedReads.splice(index, 1)
+        resolve({ ok: false, error: signal.reason })
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      entry.settle = (result) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(result)
+      }
+      this.queuedReads.push(entry)
+      if (!this.readBatchInFlight) {
+        this.readBatchInFlight = true
+        queueMicrotask(() => { void this.flushReadBatches() })
+      }
+    })
+    if (!outcome.ok) throw outcome.error
+    return outcome.state
+  }
+
+  private async flushReadBatches(): Promise<void> {
+    try {
+      while (this.queuedReads.length > 0) {
+        const batch = this.queuedReads.splice(0)
+        const controller = new AbortController()
+        const listeners: Array<{ signal: AbortSignal; listener: () => void }> = []
+        for (const entry of batch) {
+          const onBatchAbort = () => {
+            if (batch.every(item => item.signal.aborted)) controller.abort(entry.signal.reason)
+          }
+          entry.signal.addEventListener('abort', onBatchAbort, { once: true })
+          listeners.push({ signal: entry.signal, listener: onBatchAbort })
+        }
+        try {
+          const loaded = await this.operate(controller.signal, ({ state: current }) => current)
+          for (const entry of batch) {
+            if (!entry.signal.aborted) entry.settle({ ok: true, state: loaded })
+          }
+        } catch (error) {
+          for (const entry of batch) {
+            if (!entry.signal.aborted) entry.settle({ ok: false, error })
+          }
+        } finally {
+          for (const { signal: entrySignal, listener } of listeners) {
+            entrySignal.removeEventListener('abort', listener)
+          }
+        }
+      }
+    } finally {
+      this.readBatchInFlight = false
+    }
+  }
+
   private async operate<T>(signal: AbortSignal, operation: (transaction: PermissionTransaction) => T | Promise<T>): Promise<T> {
     if (this.directory === undefined) {
       const run = async (): Promise<T> => {
@@ -111,10 +190,7 @@ export class CuaPermissionStore {
     const storage = this.ctx.get('storageDomain')
     if (storage === undefined) throw new Error('Profile application permissions require storageDomain')
     const directory = await realpath(this.directory)
-    const name = `cua_permissions_${createHash('sha256').update(directory).digest('hex')}`
-    const spec = defineDomain({ name, version: 1, tables: {}, global: {
-      schema: state, initial: { migrated: false, applications: {} },
-    } })
+    const spec = this.domainSpec(directory)
     return withFileLock(join(directory, 'cua-permissions'), async () => {
       const domain = await storage.open(spec)
       try {
@@ -124,9 +200,23 @@ export class CuaPermissionStore {
     }, { signal, waitMs: this.waitMs })
   }
 
+  private domainSpec(directory: string): ReturnType<typeof createDomainSpec> {
+    if (this.cachedSpec?.directory === directory) return this.cachedSpec.spec
+    const spec = createDomainSpec(directory)
+    this.cachedSpec = { directory, spec }
+    return spec
+  }
+
   private importLegacy(): PermissionState {
     return { migrated: true, applications: Object.fromEntries(this.legacy.map(grant => [grant.id, {
       revoked: 0, always: grant, sessions: {},
     }])) }
   }
+}
+
+function createDomainSpec(directory: string) {
+  const name = `cua_permissions_${createHash('sha256').update(directory).digest('hex')}`
+  return defineDomain({ name, version: 1, tables: {}, global: {
+    schema: state, initial: { migrated: false, applications: {} },
+  } })
 }

@@ -19,6 +19,7 @@ interface ControlOptions extends AccessOptions {
   native: NativeClientConfig
   createChannel: NativeChannelFactory
   permissionParameters: (method: 'requestPermission' | 'openPermissionSettings', permission: CuaSystemPermission, locale: string) => Record<string, JsonValue>
+  onRestartHelper?: () => Promise<void>
 }
 type Control = (method: string, params: Record<string, JsonValue>) => Promise<JsonValue>
 const permissionProcess = z.object({ path: z.string().optional(), name: z.string().optional() })
@@ -52,7 +53,8 @@ export class CuaAccess extends TypertRemoteService {
   constructor(ctx: Context, private readonly policy: ApplicationAccess,
     private readonly control: Control, private readonly permissionParameters: ControlOptions['permissionParameters'],
     private readonly systemInputBlocked?: () => boolean,
-    private readonly systemInputEntry?: Context['fiber']['entry']) {
+    private readonly systemInputEntry?: Context['fiber']['entry'],
+    private readonly onRestartHelper?: () => Promise<void>) {
     super(ctx, 'cuaAccess')
   }
 
@@ -169,6 +171,19 @@ export class CuaAccess extends TypertRemoteService {
    */
   @Remote
   async retryApproval(id: CuaApplicationId): Promise<void> { await this.policy.retryApproval(id) }
+
+  /**
+   * Request a graceful shared-helper restart so newly granted macOS TCC permissions take effect.
+   * @returns Completion after the helper acknowledges restart and local connections are disposed.
+   */
+  @Remote
+  async restartHelper(): Promise<void> {
+    try {
+      await this.control('restartHelper', {})
+    } finally {
+      await this.onRestartHelper?.()
+    }
+  }
 }
 
 /**
@@ -198,12 +213,21 @@ export function installCuaAccess(ctx: Context, options: ControlOptions): Pick<Ap
     tail = operation
     return operation
   }
+  const disposeClient = async (): Promise<void> => {
+    const previous = client
+    client = undefined
+    if (previous) await previous.dispose()
+  }
+  const onRestartHelper = async (): Promise<void> => {
+    await disposeClient()
+    await options.onRestartHelper?.()
+  }
   const dispose = ctx.effect(() => async () => {
     lifetime.abort()
     await Promise.allSettled([policy.dispose(), tail])
-    await client?.dispose()
+    await disposeClient()
   }, 'cua-access.dispose')
-  new CuaAccess(ctx, policy, control, options.permissionParameters, options.systemInputBlocked, options.systemInputEntry)
+  new CuaAccess(ctx, policy, control, options.permissionParameters, options.systemInputBlocked, options.systemInputEntry, onRestartHelper)
   return { select: policy.select.bind(policy), run: policy.run.bind(policy), readCached: policy.readCached.bind(policy),
     forget: policy.forget.bind(policy), dispose }
 }

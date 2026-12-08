@@ -64,7 +64,7 @@ func discoversNormalWindowsAndVisibleAuxiliaryWindows(layer: Int, onScreen: Bool
                             bounds: WindowBounds(x: 0, y: 0, width: width, height: 100),
                             isOnScreen: onScreen, onCurrentSpace: currentSpace, layer: layer)
     #expect(window.json.object?["cacheOnly"] == (expected ? nil : .bool(true)))
-    #expect(window.json.object?.keys.contains("layer") == false)
+    #expect(window.json.object?["layer"] == .number(Double(layer)))
 }
 
 @Test func separatesUnsupportedMethodsFromInvalidParameters() throws {

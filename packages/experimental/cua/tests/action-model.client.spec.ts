@@ -6,9 +6,10 @@ import { en } from '../src/client/actions/locales.ts'
 
 /** The methods of the model-facing request schema in `src/protocol.ts`. */
 const METHODS = [
-  'getCapabilities', 'listApps', 'findApps', 'getApp', 'launchApp', 'activate', 'show', 'listWindows', 'getState',
-  'listActions', 'getActionSchema', 'performAction', 'invoke', 'toggleMouse', 'mouseMove', 'click', 'setValue',
-  'selectText', 'typeText', 'paste', 'pressKey', 'sendKeyEvent', 'scroll', 'drag', 'screenshot',
+  'getCapabilities', 'getDisplays', 'listApps', 'findApps', 'getApp', 'launchApp', 'activate', 'show', 'listWindows', 'getState',
+  'getFocusedElement', 'getElementAtPoint', 'waitFor', 'listActions', 'getActionSchema', 'performAction', 'invoke', 'toggleMouse',
+  'mouseMove', 'click', 'setValue', 'selectText', 'typeText', 'paste', 'getClipboard', 'setClipboard', 'pressKey', 'sendKeyEvent',
+  'scroll', 'drag', 'gesture', 'batch', 'screenshot',
 ]
 
 const model = (call: unknown) => cuaActionModel(PartialArguments.fromObject(call))
@@ -29,9 +30,9 @@ it('labels every method the tool accepts, by button and direction', () => {
       }
     }
   }
-  for (const clickCount of [undefined, 2]) {
+  for (const clickCount of [undefined, 2, 3]) {
     for (const holdMs of [undefined, 500]) {
-      for (const mouseButton of [undefined, 'right', 'middle']) {
+      for (const mouseButton of [undefined, 'right', 'middle', 'back', 'forward']) {
         kinds.add(model({ method: 'click', params: { clickCount, holdMs, mouseButton } }).kind!)
       }
     }

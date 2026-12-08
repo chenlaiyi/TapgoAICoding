@@ -6,9 +6,9 @@ type Params = Readonly<Record<string, unknown>>
 
 /** Methods whose label identity is the method name itself. */
 const METHOD_KINDS = [
-  'getCapabilities', 'listApps', 'findApps', 'getApp', 'launchApp', 'activate', 'show', 'listWindows', 'getState',
-  'listActions', 'getActionSchema', 'performAction', 'mouseMove', 'click', 'setValue', 'selectText',
-  'typeText', 'paste', 'pressKey', 'scroll', 'drag', 'screenshot',
+  'getCapabilities', 'getDisplays', 'listApps', 'findApps', 'getApp', 'launchApp', 'activate', 'show', 'listWindows', 'getState',
+  'getFocusedElement', 'getElementAtPoint', 'waitFor', 'listActions', 'getActionSchema', 'performAction', 'mouseMove', 'click',
+  'setValue', 'selectText', 'typeText', 'paste', 'getClipboard', 'setClipboard', 'pressKey', 'scroll', 'drag', 'gesture', 'batch', 'screenshot',
 ] as const
 
 /**
@@ -19,8 +19,9 @@ const METHOD_KINDS = [
  * read, and a cursor placement also read as their own actions.
  */
 export type CuaActionKind = typeof METHOD_KINDS[number]
-  | 'doubleClick' | 'rightClick' | 'middleClick' | 'rightDoubleClick' | 'middleDoubleClick' | 'rightDrag' | 'middleDrag'
-  | 'clickAndHold' | 'doubleClickAndHold' | 'rightClickAndHold' | 'middleClickAndHold'
+  | 'doubleClick' | 'tripleClick' | 'rightClick' | 'middleClick' | 'backClick' | 'forwardClick'
+  | 'rightDoubleClick' | 'middleDoubleClick' | 'rightDrag' | 'middleDrag'
+  | 'clickAndHold' | 'doubleClickAndHold' | 'tripleClickAndHold' | 'rightClickAndHold' | 'middleClickAndHold'
   | 'rightDoubleClickAndHold' | 'middleDoubleClickAndHold'
   | 'mouseDown' | 'mouseUp' | 'rightMouseDown' | 'rightMouseUp' | 'middleMouseDown' | 'middleMouseUp'
   | 'keyDown' | 'keyUp'
@@ -54,10 +55,10 @@ const DETAIL_MAX_LENGTH = 200
 const NONE: CuaActionDetail = { type: 'none' }
 
 /** The literal text a method enters or selects. */
-const QUOTED_FIELDS: Readonly<Record<string, string>> = { typeText: 'text', paste: 'text', selectText: 'text' }
+const QUOTED_FIELDS: Readonly<Record<string, string>> = { typeText: 'text', paste: 'text', setClipboard: 'text', selectText: 'text' }
 
 /** The identifier that says what a method acted on. */
-const PLAIN_FIELDS: Readonly<Record<string, string>> = { getApp: 'selector' }
+const PLAIN_FIELDS: Readonly<Record<string, string>> = { getApp: 'selector', waitFor: 'event', gesture: 'kind' }
 
 type Button = 'left' | 'right' | 'middle'
 
@@ -90,6 +91,9 @@ function actionKind(method: string, params: Params): CuaActionKind | undefined {
     case 'click': {
       // A zero hold releases immediately, as an ordinary click does.
       const held = typeof params.holdMs === 'number' && params.holdMs > 0
+      if (params.mouseButton === 'back') return 'backClick'
+      if (params.mouseButton === 'forward') return 'forwardClick'
+      if (params.clickCount === 3) return held ? 'tripleClickAndHold' : 'tripleClick'
       if (params.clickCount === 2) return (held ? DOUBLE_HOLD_KINDS : DOUBLE_CLICK_KINDS)[button(params)]
       return (held ? HOLD_KINDS : CLICK_KINDS)[button(params)]
     }
@@ -167,7 +171,7 @@ export function cuaActionModel(args: CuaCallArguments): CuaActionModel {
   const params: Params = typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}
   const kind = actionKind(method, params)
   if (kind === undefined) return { kind, modifiers: [], detail: { type: 'plain', text: method } }
-  // Only click and drag hold modifiers; a keystroke's modifiers belong to its detail.
-  const modifiers = method === 'click' || method === 'drag' ? strings(params.modifiers) : []
+  // Pointer actions (click, drag, scroll) carry held modifiers separately; a keystroke's modifiers belong to its detail.
+  const modifiers = method === 'click' || method === 'drag' || method === 'scroll' ? strings(params.modifiers) : []
   return { kind, modifiers, detail: actionDetail(method, params) }
 }

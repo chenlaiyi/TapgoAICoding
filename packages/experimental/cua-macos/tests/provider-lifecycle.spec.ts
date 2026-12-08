@@ -453,9 +453,10 @@ it('reports declared methods outside a turn while merging runtime native fields'
   expect(result.isError).toBe(false)
   expect(result.value).toEqual({ ...runtime, platform: 'macos', systemInput: true, appLevelAccessibility: true, keyboard: ['app'], browser: false,
     coordinateSpace: 'screenshot-pixels', methods: [
-      'activate', 'click', 'drag', 'findApps', 'getActionSchema', 'getApp', 'getCapabilities', 'getState', 'invoke', 'launchApp',
+      'activate', 'batch', 'click', 'drag', 'findApps', 'gesture', 'getActionSchema', 'getApp', 'getCapabilities',
+      'getClipboard', 'getDisplays', 'getElementAtPoint', 'getFocusedElement', 'getState', 'invoke', 'launchApp',
       'listActions', 'listApps', 'listWindows', 'mouseMove', 'paste', 'performAction', 'pressKey', 'screenshot', 'scroll',
-      'selectText', 'sendKeyEvent', 'setValue', 'show', 'toggleMouse', 'typeText',
+      'selectText', 'sendKeyEvent', 'setClipboard', 'setValue', 'show', 'toggleMouse', 'typeText', 'waitFor',
     ] })
   expect(native.request).toHaveBeenCalledExactlyOnceWith('getCapabilities', {}, expect.any(AbortSignal), brandString<ToolCallId>('lifecycle-1'))
 })
@@ -684,7 +685,7 @@ it('supplies configured resource bounds and clears registrations on unload', asy
   native.request.mockResolvedValueOnce({ appHandle: 'app-one', windowId: null, snapshotId: 's', tree: 'Window', truncated: false,
     windows: [{ windowId: '7', appName: 'Fixture', title: 'Window', bounds: imageMetadata.bounds, isOnScreen: true, onCurrentSpace: true }] })
   await f.execute('getState', { appHandle: 'app-one' })
-  expect(native.request).toHaveBeenLastCalledWith('getState', { appHandle: 'app-one', maxElements: 64, maxDepth: 8 }, expect.any(AbortSignal), brandString<ToolCallId>('lifecycle-2'))
+  expect(native.request).toHaveBeenLastCalledWith('getState', { appHandle: 'app-one', includeElements: false, maxElements: 64, maxDepth: 8 }, expect.any(AbortSignal), brandString<ToolCallId>('lifecycle-2'))
   await f.execute('drag', { appHandle: 'app-one', windowId: '7', fromX: 1, fromY: 2, toX: 3, toY: 4, relative: true })
   expect(native.request).toHaveBeenLastCalledWith('drag', expect.objectContaining({ durationMs: 200, steps: 10 }), expect.any(AbortSignal), brandString<ToolCallId>('lifecycle-3'))
   await f.execute('paste', { appHandle: 'app-one', text: 'hello', format: 'text' })
@@ -1620,4 +1621,124 @@ it.each([true, false])('shares approval between system clicks and keyboard chord
   }
   expect(f.ask).toHaveBeenCalledTimes(1)
   if (!allow) expect(native.request).not.toHaveBeenCalled()
+})
+
+it('restarts the helper through cuaAccess, disposes active agent clients, and resets coordinates', async () => {
+  const f = await setup(undefined, undefined, { requireSystemInputApproval: false })
+  await selectApplication(f)
+  const agentClient = native.instances.at(-1)!
+  native.request.mockResolvedValueOnce([{ windowId: '7', appName: 'Fixture', title: 'Window', bounds: { x: 0, y: 0, width: 100, height: 100 }, isOnScreen: true, onCurrentSpace: true }])
+  await f.execute('listWindows', { appHandle: 'app-one' })
+  native.request.mockResolvedValueOnce({ restarted: true })
+  await f.ctx.cuaAccess.restartHelper()
+  expect(agentClient.disposed).toBe(true)
+  expect((await f.execute('listWindows', { appHandle: 'app-one' })).isError).toBe(true)
+})
+
+it('forwards maxClipboardBytes for clipboard reads/writes and GPU maxLongEdge only on uncropped screenshots', async () => {
+  const f = await setup(undefined, undefined, {
+    requireSystemInputApproval: false,
+    screenshotTarget: { longEdge: 1280, maxBytes: 1_000_000 },
+  })
+  await selectApplication(f)
+  const root = await mkdtemp(join(tmpdir(), 'dsh-cua-zoom-target-'))
+  onTestFinished(async () => { await f.ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
+  await f.ctx.plugin(LocalAttachmentStore, { dshHome: root })
+  native.request.mockResolvedValueOnce({ format: 'text', data: 'abc', availableTypes: ['public.utf8-plain-text'] })
+  expect((await f.execute('getClipboard', {})).isError).toBe(false)
+  expect(native.request).toHaveBeenLastCalledWith('getClipboard', { maxClipboardBytes: config.maxClipboardBytes }, expect.any(AbortSignal), expect.any(String))
+
+  native.request.mockResolvedValueOnce({ dispatched: true })
+  expect((await f.execute('setClipboard', { text: 'xyz', format: 'text' })).isError).toBe(false)
+  expect(native.request).toHaveBeenLastCalledWith('setClipboard', { text: 'xyz', format: 'text', maxClipboardBytes: config.maxClipboardBytes }, expect.any(AbortSignal), expect.any(String))
+
+  const png = (await sharp({ create: { width: 200, height: 100, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png().toBuffer()).toString('base64')
+  const cropPng = (await sharp({ create: { width: 50, height: 50, channels: 4, background: { r: 0, g: 255, b: 0, alpha: 1 } } }).png().toBuffer()).toString('base64')
+
+  native.request.mockResolvedValueOnce({
+    mimeType: 'image/png', data: png, pixelWidth: 200, pixelHeight: 100,
+    bounds: { x: 0, y: 0, width: 100, height: 50 }, coordinateSpace: 'window-points', windowId: '7',
+  })
+  expect((await f.execute('screenshot', { appHandle: 'app-one', windowId: '7' })).isError).toBe(false)
+  expect(native.request).toHaveBeenLastCalledWith('screenshot', {
+    appHandle: 'app-one', windowId: '7', maxLongEdge: 1280,
+  }, expect.any(AbortSignal), expect.any(String))
+
+  // Cropped screenshot omits maxLongEdge and preserves full-window coordinate mapping (200x100 -> 100x50).
+  native.request.mockResolvedValueOnce({
+    mimeType: 'image/png', data: cropPng, pixelWidth: 50, pixelHeight: 50,
+    bounds: { x: 0, y: 0, width: 100, height: 50 }, cropBounds: { x: 10, y: 10, width: 25, height: 25 },
+    coordinateSpace: 'window-points', windowId: '7',
+  })
+  expect((await f.execute('screenshot', {
+    appHandle: 'app-one', windowId: '7', rect: { x: 20, y: 20, width: 50, height: 50 },
+  })).isError).toBe(false)
+  expect(native.request).toHaveBeenLastCalledWith('screenshot', {
+    appHandle: 'app-one', windowId: '7', rect: { x: 10, y: 10, width: 25, height: 25 },
+  }, expect.any(AbortSignal), expect.any(String))
+
+  // Subsequent click at (100, 50) still maps against full-window (200x100 -> 50, 25), not the 50x50 crop!
+  native.request.mockResolvedValueOnce({ dispatched: true })
+  expect((await f.execute('click', { appHandle: 'app-one', windowId: '7', x: 100, y: 50 })).isError).toBe(false)
+  expect(native.request).toHaveBeenLastCalledWith('click', {
+    appHandle: 'app-one', windowId: '7', x: 50, y: 25,
+  }, expect.any(AbortSignal), expect.any(String))
+})
+
+it('gates media keys, cross-window drags, and batch system steps behind system input and locks cross-app drags deterministically', async () => {
+  // First verify SYSTEM_INPUT_BLOCKED when blockSystemInput is true.
+  const blocked = await setup(undefined, undefined, { blockSystemInput: true })
+  await selectApplication(blocked)
+  native.request.mockResolvedValueOnce([{ windowId: '7', appName: 'Fixture', title: 'W', bounds: { x: 0, y: 0, width: 100, height: 100 }, isOnScreen: true, onCurrentSpace: true }])
+  await blocked.execute('listWindows', { appHandle: 'app-one' })
+  expect(JSON.stringify((await blocked.execute('pressKey', { appHandle: 'app-one', key: 'volume_up' })).content)).toContain('SYSTEM_INPUT_BLOCKED')
+  expect(JSON.stringify((await blocked.execute('drag', {
+    appHandle: 'app-one', windowId: '7', fromX: 100, fromY: 100, toX: 200, toY: 200, relative: true, targetWindowId: '8',
+  })).content)).toContain('SYSTEM_INPUT_BLOCKED')
+  expect(JSON.stringify((await blocked.execute('batch', {
+    appHandle: 'app-one', steps: [{ op: 'pressKey', key: 'mute' }],
+  })).content)).toContain('SYSTEM_INPUT_BLOCKED')
+
+  // Now allow system input and test cross-app drag in both handle orderings + batch with useSystemInput.
+  const f = await setup(undefined, undefined, { blockSystemInput: false, requireSystemInputApproval: false })
+  await f.ctx.plugin(UserQuestions)
+  const answer = vi.spyOn(f.ctx.userQuestions, 'ask').mockResolvedValue({
+    answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }],
+  })
+  native.request.mockResolvedValueOnce({
+    appHandle: 'app-a', pid: 1, name: 'AppA', bundleId: 'test.a', running: true,
+    authorization: { id: 'a'.repeat(64), name: 'AppA', executablePath: '/Applications/AppA.app/Contents/MacOS/AppA' },
+  })
+  await f.execute('getApp', { selector: 'AppA' })
+  native.request.mockResolvedValueOnce({
+    appHandle: 'app-z', pid: 2, name: 'AppZ', bundleId: 'test.z', running: true,
+    authorization: { id: 'b'.repeat(64), name: 'AppZ', executablePath: '/Applications/AppZ.app/Contents/MacOS/AppZ' },
+  })
+  await f.execute('getApp', { selector: 'AppZ' })
+  expect(answer).toHaveBeenCalledTimes(2)
+
+  native.request.mockResolvedValueOnce([{ windowId: '1', appName: 'AppA', title: 'A', bounds: { x: 0, y: 0, width: 100, height: 100 }, isOnScreen: true, onCurrentSpace: true }])
+  await f.execute('listWindows', { appHandle: 'app-a' })
+  native.request.mockResolvedValueOnce([{ windowId: '2', appName: 'AppZ', title: 'Z', bounds: { x: 0, y: 0, width: 200, height: 200 }, isOnScreen: true, onCurrentSpace: true }])
+  await f.execute('listWindows', { appHandle: 'app-z' })
+
+  // Drag app-a -> app-z and app-z -> app-a to exercise both dual-lock orderings.
+  native.request.mockResolvedValueOnce({ dispatched: true })
+  expect((await f.execute('drag', {
+    appHandle: 'app-a', windowId: '1', fromX: 500, fromY: 500, toX: 500, toY: 500, relative: true,
+    targetAppHandle: 'app-z', targetWindowId: '2', useSystemInput: true,
+  })).isError).toBe(false)
+
+  native.request.mockResolvedValueOnce({ dispatched: true })
+  expect((await f.execute('drag', {
+    appHandle: 'app-z', windowId: '2', fromX: 500, fromY: 500, toX: 500, toY: 500, relative: true,
+    targetAppHandle: 'app-a', targetWindowId: '1', useSystemInput: true,
+  })).isError).toBe(false)
+
+  // Batch containing explicit useSystemInput step + media key step.
+  native.request.mockResolvedValueOnce({ completed: 2, total: 2, dispatched: true, results: [] })
+  expect((await f.execute('batch', {
+    appHandle: 'app-a',
+    steps: [{ op: 'pressKey', key: 'a', useSystemInput: true }, { op: 'pressKey', key: 'volume_down' }],
+  })).isError).toBe(false)
 })

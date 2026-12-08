@@ -61,7 +61,8 @@ def main():
                 windows = helper.call('listWindows', owner)
                 assert panel_id in [window['windowId'] for window in windows], windows
                 listed = next(window for window in windows if window['windowId'] == panel_id)
-                assert set(listed) == {'windowId', 'appName', 'title', 'bounds', 'isOnScreen', 'onCurrentSpace'}, listed
+                assert set(listed) <= {'windowId', 'appName', 'title', 'bounds', 'isOnScreen', 'onCurrentSpace', 'layer', 'displayId', 'scaleFactor'}, listed
+                assert {'windowId', 'appName', 'title', 'bounds', 'isOnScreen', 'onCurrentSpace'} <= set(listed), listed
                 assert listed['onCurrentSpace'] is True, listed
                 application = helper.call('getState', params)
                 assert application['focusedWindowId'] == actual['mainWindowId'], application

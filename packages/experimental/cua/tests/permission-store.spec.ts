@@ -176,3 +176,90 @@ it('keeps storage reads and other applications available while one native operat
   await expect(b.store.withApplication(grant.id, signal, async () => { throw new Error('dispatch failed') })).rejects.toThrow('dispatch failed')
   expect(await a.store.withApplication(grant.id, signal, async () => 'released')).toBe('released')
 })
+
+it('coalesces concurrent readState calls, handles partial and full aborts, and propagates storage errors', async () => {
+  const ctx = new Context(); onTestFinished(() => ctx.fiber.dispose())
+  const temporary = new CuaPermissionStore(ctx, [], 1000)
+  expect(await temporary.readState(signal, state => state.migrated)).toBe(true)
+
+  const f = await setup(), a = await f.open(f.directory, [grant])
+  const preAborted = new AbortController(); preAborted.abort(new Error('already aborted'))
+  await expect(a.store.readState(preAborted.signal, state => state)).rejects.toThrow('already aborted')
+
+  const [first, second] = await Promise.all([
+    a.store.readState(signal, state => state.applications[grant.id]?.always?.name),
+    a.store.readState(signal, state => Object.keys(state.applications)),
+  ])
+  expect(first).toBe('Fixture')
+  expect(second).toEqual([grant.id])
+
+  // Abort one caller before the microtask flush so it is spliced out while its peer succeeds.
+  const preFlushAbort = new AbortController()
+  const abortedBeforeFlush = a.store.readState(preFlushAbort.signal, state => state.migrated)
+  const survivingBeforeFlush = a.store.readState(signal, state => state.migrated)
+  preFlushAbort.abort(new Error('aborted before flush'))
+  await expect(abortedBeforeFlush).rejects.toThrow('aborted before flush')
+  expect(await survivingBeforeFlush).toBe(true)
+
+  // Block the profile file lock so a batched read stays in flight, then abort one of two callers.
+  const b = await f.open(f.directory)
+  const holdEntered = Promise.withResolvers<undefined>(), holdRelease = Promise.withResolvers<undefined>()
+  onTestFinished(() => { holdRelease.resolve(undefined) })
+  const holding = b.store.withState(signal, async (tx) => {
+    holdEntered.resolve(undefined)
+    await holdRelease.promise
+    return tx.state
+  })
+  await holdEntered.promise
+
+  const inFlightAbort = new AbortController()
+  const abortedInFlight = a.store.readState(inFlightAbort.signal, state => state.migrated)
+  const keptInFlight = a.store.readState(signal, state => state.migrated)
+  await Promise.resolve()
+  inFlightAbort.abort(new Error('aborted in flight'))
+  await expect(abortedInFlight).rejects.toThrow('aborted in flight')
+  holdRelease.resolve(undefined)
+  await holding
+  expect(await keptInFlight).toBe(true)
+
+  // Block again and abort ALL callers in flight so the shared batch controller aborts the locked load.
+  const allEntered = Promise.withResolvers<undefined>(), allRelease = Promise.withResolvers<undefined>()
+  onTestFinished(() => { allRelease.resolve(undefined) })
+  const holdingAll = b.store.withState(signal, async (tx) => {
+    allEntered.resolve(undefined)
+    await allRelease.promise
+    return tx.state
+  })
+  await allEntered.promise
+  const c1 = new AbortController(), c2 = new AbortController()
+  const r1 = a.store.readState(c1.signal, state => state.migrated)
+  const r2 = a.store.readState(c2.signal, state => state.migrated)
+  await Promise.resolve()
+  c1.abort(new Error('first abort'))
+  c2.abort(new Error('second abort'))
+  await expect(r1).rejects.toThrow('first abort')
+  await expect(r2).rejects.toThrow('second abort')
+  allRelease.resolve(undefined)
+  await holdingAll
+
+  // Propagate storage failures to active batched readers while skipping callers that aborted meanwhile.
+  const file = join(f.storageRoot, (await readdir(f.storageRoot))[0]!)
+  await writeFile(file, '{broken')
+  const errHoldEntered = Promise.withResolvers<undefined>(), errHoldRelease = Promise.withResolvers<undefined>()
+  onTestFinished(() => { errHoldRelease.resolve(undefined) })
+  const errHolder = b.store.withApplication(grant.id, signal, async () => {
+    errHoldEntered.resolve(undefined)
+    await errHoldRelease.promise
+  })
+  await errHoldEntered.promise
+  const errAbort = new AbortController()
+  const failingA = a.store.readState(signal, state => state)
+  const failingB = a.store.readState(errAbort.signal, state => state)
+  await Promise.resolve()
+  errAbort.abort(new Error('left before error'))
+  await expect(failingB).rejects.toThrow('left before error')
+  await expect(failingA).rejects.toThrow()
+  errHoldRelease.resolve(undefined)
+  await errHolder
+  await a.store.drain()
+})

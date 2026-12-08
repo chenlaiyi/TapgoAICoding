@@ -76,15 +76,35 @@ private struct Reader {
     #expect(delta.indexed[3] == AXUIElementCreateApplication(103))
 }
 
-@Test func cutoffAndUnreadableReadsCannotImplyRemovals() throws {
+@Test func cutoffResetsBaselineAndUnreadableReadsNeverImplyRemovals() throws {
     let full = try tree(titles)
-    for partial in [try tree(titles, maxElements: 4), try tree(titles, missing: 5)] {
-        var r = Reader()
-        _ = try r.read(full)
-        #expect(try r.read(partial).tree == partial.tree)
-        #expect(r.baseline == nil)
-        #expect(try r.read(full).tree == full.tree)
-    }
+    // Truncation still resets baseline because arbitrary subtrees may be omitted.
+    var truncatedReader = Reader()
+    _ = try truncatedReader.read(full)
+    let cutoff = try tree(titles, maxElements: 4)
+    #expect(try truncatedReader.read(cutoff).tree == cutoff.tree)
+    #expect(truncatedReader.baseline == nil)
+    #expect(try truncatedReader.read(full).tree == full.tree)
+
+    // Unreadable child under an incomplete parent never emits false removal and keeps diffing alive.
+    var partialReader = Reader()
+    _ = try partialReader.read(full)
+    let unreadable = try partialReader.read(try tree(titles, missing: 5))
+    #expect(!unreadable.tree.contains("Removed element IDs"))
+    #expect(unreadable.tree.contains("Some elements could not be read"))
+    #expect(partialReader.baseline != nil)
+
+    // Changing a healthy sibling while node 5 remains unreadable emits a minimal incremental diff.
+    var renamed = titles
+    renamed[2] = "Updated 3"
+    let delta = try partialReader.read(try tree(renamed, missing: 5))
+    #expect(delta.tree.contains("~\t3 AXButton \"Updated 3\""))
+    #expect(!delta.tree.contains("Removed element IDs"))
+
+    // Once node 5 becomes readable again, it retains its carried-over ID without spurious insertion.
+    let recovered = try partialReader.read(try tree(renamed))
+    #expect(recovered.tree == "There has been no change in the accessibility tree.")
+    #expect(recovered.indexed[5] == AXUIElementCreateApplication(105))
 }
 
 @Test func incompleteNumberedReadsKeepObservedFocusAndSelection() throws {
@@ -97,7 +117,7 @@ private struct Reader {
     let unreadable = try r.read(tree(titles, missing: 2, focused: 1, selectedText: "sample"))
     #expect(unreadable.hasUnreadableElements)
     #expect(unreadable.tree.hasSuffix("Selected text: \"sample\""))
-    #expect(r.baseline == nil)
+    #expect(r.baseline != nil)
 
     let outside = try r.read(tree(titles, maxElements: 2, focused: 3))
     #expect(!outside.tree.contains("The focused UI element"))

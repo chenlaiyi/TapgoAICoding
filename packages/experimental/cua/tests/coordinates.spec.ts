@@ -113,3 +113,95 @@ it('keeps other windows mapped during scoped observations and only removes the s
   coordinates.observe(handle, [], '7')
   expect(() => coordinates.parameters(call('click', { x: 0, y: 0 }))).toThrow('STALE_SNAPSHOT')
 })
+
+it('converts screenshot rect regions in pixel and relative units and rejects out-of-bounds spans', () => {
+  const coordinates = new CuaCoordinates()
+  coordinates.screenshot(handle, '7', window(640, 480).bounds, { width: 1280, height: 960 })
+  expect(coordinates.parameters(call('screenshot', { relative: false }))).toEqual({ appHandle: handle, windowId: '7' })
+  expect(coordinates.parameters(call('screenshot', {
+    rect: { x: 160, y: 240, width: 640, height: 480 }, showsCursor: true,
+  }))).toEqual({
+    appHandle: handle, windowId: '7', rect: { x: 80, y: 120, width: 320, height: 240 }, showsCursor: true,
+  })
+  expect(coordinates.parameters(call('screenshot', {
+    rect: { x: 250, y: 500, width: 500, height: 250 }, relative: true,
+  }))).toEqual({
+    appHandle: handle, windowId: '7', rect: { x: 160, y: 240, width: 320, height: 120 },
+  })
+  expect(() => coordinates.parameters(call('screenshot', {
+    rect: { x: 800, y: 0, width: 600, height: 100 },
+  }))).toThrow('INVALID_ARGUMENT')
+  expect(() => coordinates.parameters(call('screenshot', {
+    rect: { x: 600, y: 0, width: 500, height: 100 }, relative: true,
+  }))).toThrow('INVALID_ARGUMENT')
+})
+
+it('converts drag waypoints, cross-window/cross-app endpoints, gestures, and element hit tests', () => {
+  const coordinates = new CuaCoordinates()
+  const otherApp = 'app-other' as CuaAppHandle
+  coordinates.screenshot(handle, '7', window(640, 480).bounds, { width: 1280, height: 960 })
+  coordinates.screenshot(otherApp, '9', window(800, 600).bounds, { width: 400, height: 300 })
+
+  expect(coordinates.parameters(call('drag', {
+    fromX: 320, fromY: 240, toX: 200, toY: 150,
+    targetAppHandle: otherApp, targetWindowId: '9',
+    waypoints: [{ x: 640, y: 480 }],
+  }))).toEqual({
+    appHandle: handle, windowId: '7',
+    fromX: 160, fromY: 120, toX: 400, toY: 300,
+    targetAppHandle: otherApp, targetWindowId: '9',
+    waypoints: [{ x: 320, y: 240 }],
+  })
+
+  expect(coordinates.parameters(call('gesture', {
+    x: 640, y: 480, kind: 'magnify', magnification: 0.5,
+  }))).toEqual({
+    appHandle: handle, windowId: '7', x: 320, y: 240, kind: 'magnify', magnification: 0.5,
+  })
+  expect(coordinates.parameters(call('getElementAtPoint', {
+    x: 500, y: 250, relative: true, maxValueChars: 80,
+  }))).toEqual({
+    appHandle: handle, windowId: '7', x: 320, y: 120, maxValueChars: 80,
+  })
+})
+
+it('converts coordinate steps inside batch requests and rejects batch coordinates without a windowId', () => {
+  const coordinates = new CuaCoordinates()
+  coordinates.screenshot(handle, '7', window(640, 480).bounds, { width: 1280, height: 960 })
+  coordinates.observe(handle, [{ ...window(1000, 500), windowId: '8' }], '8')
+
+  const batched = Request.parse({
+    method: 'batch',
+    params: {
+      appHandle: handle,
+      windowId: '7',
+      steps: [
+        { op: 'pressKey', key: 'Return' },
+        { op: 'click', elementId: '4', snapshotId: 'snap-1' },
+        { op: 'click', x: 640, y: 480 },
+        { op: 'scroll', windowId: '8', x: 500, y: 200, relative: true, deltaLinesY: -3 },
+        { op: 'sleep', ms: 10 },
+      ],
+    },
+  })
+  expect(coordinates.parameters(batched)).toEqual({
+    appHandle: handle,
+    windowId: '7',
+    steps: [
+      { op: 'pressKey', key: 'Return' },
+      { op: 'click', elementId: '4', snapshotId: 'snap-1' },
+      { op: 'click', x: 320, y: 240 },
+      { op: 'scroll', windowId: '8', x: 500, y: 100, deltaLinesY: -3 },
+      { op: 'sleep', ms: 10 },
+    ],
+  })
+
+  const missingWindow = Request.parse({
+    method: 'batch',
+    params: {
+      appHandle: handle,
+      steps: [{ op: 'click', x: 10, y: 20 }],
+    },
+  })
+  expect(() => coordinates.parameters(missingWindow)).toThrow('INVALID_ARGUMENT')
+})

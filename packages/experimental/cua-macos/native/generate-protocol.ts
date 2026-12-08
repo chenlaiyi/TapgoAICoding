@@ -15,8 +15,9 @@ export function renderNativeProtocol(): { json: string; swift: string } {
     maxDepth: z.number().int().min(1).max(AX_TRAVERSAL_MAX.maxDepth),
   })
   const { fields, enums, json } = nativeProtocol({
-    getState: traversal,
+    getState: traversal.extend({ includeElements: z.boolean().optional() }),
     paste: traversal,
+    screenshot: z.object({ maxLongEdge: z.number().int().min(64).max(8192).optional() }),
     requestPermission: PermissionGuideParameters, openPermissionSettings: PermissionSettingsParameters,
   }, [
     z.object({ method: z.literal('takeWindowActivity'), params: z.object({ appHandle: z.string(),

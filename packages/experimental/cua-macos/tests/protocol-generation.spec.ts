@@ -82,13 +82,17 @@ describe('native protocol generation', () => {
   })
 
   it.each([
-    { method: 'drag', params: { appHandle: 'app', windowId: '1', fromX: 1, fromY: 1, toX: 2, toY: 2, steps: 1 } },
+    { method: 'getState', params: { appHandle: 'app', includeElements: false } },
+    { method: 'screenshot', params: { appHandle: 'app', windowId: '1', maxLongEdge: 1280 } },
     { method: 'paste', params: { appHandle: 'app', text: 'text', maxClipboardBytes: 1024 } },
     { method: 'paste', params: { appHandle: 'app', text: 'text', pasteReadTimeoutMs: 1000 } },
+    { method: 'getClipboard', params: { maxClipboardBytes: 1024 } },
+    { method: 'setClipboard', params: { text: 'text', maxClipboardBytes: 1024 } },
     { method: 'mouseMove', params: { appHandle: 'app', windowId: '1', x: 0, y: 0, allowSystemPointer: true } },
     { method: 'findApps', params: { query: 'Editor', maxAppMatches: 1 } },
     { method: 'getHeldInputs', params: {} },
     { method: 'releaseHeldInputs', params: {} },
+    { method: 'restartHelper', params: {} },
     { method: 'takeWindowActivity', params: { appHandle: 'app', observations: { '7': '123' } } },
     { method: 'clearWindowActivity', params: {} },
     { method: 'applicationIcons', params: { paths: ['/Applications/Fixture.app'] } },

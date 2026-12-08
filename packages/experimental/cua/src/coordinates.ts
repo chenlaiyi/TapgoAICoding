@@ -10,6 +10,10 @@ interface Frame {
   image?: { width: number; height: number }
 }
 
+type ResolvedFrame =
+  | { kind: 'relative'; width: number; height: number }
+  | { kind: 'pixel'; width: number; height: number; pixels: { width: number; height: number } }
+
 /** Tracks only the current window geometry and last successfully prepared screenshot. */
 export class CuaCoordinates {
   private readonly applications = new Map<CuaAppHandle, Map<string, Frame>>()
@@ -53,25 +57,85 @@ export class CuaCoordinates {
    * @returns native parameters with Host-only coordinate options removed.
    */
   parameters(request: CuaOperation): Record<string, JsonValue> {
-    const params = request.params
-    const native = z.record(z.string(), z.json()).parse(params)
-    if (!('x' in params) && !('fromX' in params)) return native
-    const frame = this.applications.get(params.appHandle as CuaAppHandle)?.get(params.windowId)
-    if (!frame || frame.width <= 0 || frame.height <= 0) throw new NativeError('STALE_SNAPSHOT', 'Read fresh window state before coordinate input')
-    const relative = params.relative === true
-    if (!relative && !frame.image) throw new NativeError('SCREENSHOT_REQUIRED', 'Take a fresh screenshot before using absolute pixel coordinates')
-    const convert = (value: number, axis: 'width' | 'height'): number => {
-      const pixels = frame.image?.[axis] ?? frame[axis]
-      if (relative) return Math.min(value / 1000 * frame[axis], Math.max(0, frame[axis] - 1))
-      if (value >= pixels) throw new NativeError('INVALID_ARGUMENT', 'Coordinate is outside the latest screenshot')
-      return value * frame[axis] / pixels
+    const native = z.record(z.string(), z.json()).parse(request.params)
+    if (request.method === 'batch') {
+      const batchParams = request.params
+      const steps = batchParams.steps.map((step) => {
+        if ((step.op !== 'click' && step.op !== 'scroll') || step.x === undefined || step.y === undefined) return step
+        const stepWindowId = step.windowId ?? batchParams.windowId
+        if (stepWindowId === undefined) throw new NativeError('INVALID_ARGUMENT', `Batch ${step.op} with coordinates requires windowId`)
+        const frame = this.requireFrame(batchParams.appHandle as CuaAppHandle, stepWindowId, step.relative === true)
+        const { relative: _relative, ...rest } = step
+        return { ...rest, x: this.convertAxis(frame, step.x, 'width'), y: this.convertAxis(frame, step.y, 'height') }
+      })
+      return { ...native, steps: z.array(z.json()).parse(steps) }
     }
+    if (request.method === 'screenshot') {
+      const shotParams = request.params
+      if (shotParams.rect === undefined) {
+        delete native.relative
+        return native
+      }
+      const frame = this.requireFrame(shotParams.appHandle as CuaAppHandle, shotParams.windowId, shotParams.relative === true)
+      delete native.relative
+      const x = this.convertAxis(frame, shotParams.rect.x, 'width')
+      const y = this.convertAxis(frame, shotParams.rect.y, 'height')
+      const width = this.convertSpan(frame, shotParams.rect.width, 'width', shotParams.rect.x)
+      const height = this.convertSpan(frame, shotParams.rect.height, 'height', shotParams.rect.y)
+      native.rect = { x, y, width, height }
+      return native
+    }
+    const params = request.params
+    if (!('x' in params) && !('fromX' in params)) return native
+    const relative = params.relative === true
+    const sourceApp = params.appHandle as CuaAppHandle
+    const frame = this.requireFrame(sourceApp, params.windowId, relative)
     delete native.relative
-    if ('x' in params) { native.x = convert(params.x, 'width'); native.y = convert(params.y, 'height') }
-    else {
-      native.fromX = convert(params.fromX, 'width'); native.fromY = convert(params.fromY, 'height')
-      native.toX = convert(params.toX, 'width'); native.toY = convert(params.toY, 'height')
+    if ('x' in params) {
+      native.x = this.convertAxis(frame, params.x, 'width')
+      native.y = this.convertAxis(frame, params.y, 'height')
+    } else {
+      native.fromX = this.convertAxis(frame, params.fromX, 'width')
+      native.fromY = this.convertAxis(frame, params.fromY, 'height')
+      const targetApp = (params.targetAppHandle ?? sourceApp) as CuaAppHandle
+      const targetWindow = params.targetWindowId ?? params.windowId
+      const targetFrame = targetWindow === params.windowId && targetApp === sourceApp
+        ? frame
+        : this.requireFrame(targetApp, targetWindow, relative)
+      native.toX = this.convertAxis(targetFrame, params.toX, 'width')
+      native.toY = this.convertAxis(targetFrame, params.toY, 'height')
+      if (params.waypoints !== undefined) {
+        native.waypoints = params.waypoints.map(waypoint => ({
+          x: this.convertAxis(frame, waypoint.x, 'width'),
+          y: this.convertAxis(frame, waypoint.y, 'height'),
+        }))
+      }
     }
     return native
+  }
+
+  private requireFrame(appHandle: CuaAppHandle, windowId: string, relative: boolean): ResolvedFrame {
+    const frame = this.applications.get(appHandle)?.get(windowId)
+    if (!frame || frame.width <= 0 || frame.height <= 0) throw new NativeError('STALE_SNAPSHOT', 'Read fresh window state before coordinate input')
+    if (relative) return { kind: 'relative', width: frame.width, height: frame.height }
+    if (!frame.image) throw new NativeError('SCREENSHOT_REQUIRED', 'Take a fresh screenshot before using absolute pixel coordinates')
+    return { kind: 'pixel', width: frame.width, height: frame.height, pixels: frame.image }
+  }
+
+  private convertAxis(frame: ResolvedFrame, value: number, axis: 'width' | 'height'): number {
+    if (frame.kind === 'relative') return Math.min(value / 1000 * frame[axis], Math.max(0, frame[axis] - 1))
+    const pixels = frame.pixels[axis]
+    if (value >= pixels) throw new NativeError('INVALID_ARGUMENT', 'Coordinate is outside the latest screenshot')
+    return value * frame[axis] / pixels
+  }
+
+  private convertSpan(frame: ResolvedFrame, span: number, axis: 'width' | 'height', origin: number): number {
+    if (frame.kind === 'relative') {
+      if (origin + span > 1000) throw new NativeError('INVALID_ARGUMENT', 'Rectangle extends outside the target window')
+      return span / 1000 * frame[axis]
+    }
+    const pixels = frame.pixels[axis]
+    if (origin + span > pixels) throw new NativeError('INVALID_ARGUMENT', 'Rectangle extends outside the latest screenshot')
+    return span * frame[axis] / pixels
   }
 }
