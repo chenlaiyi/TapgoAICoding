@@ -214,10 +214,15 @@ export async function buildWindowsRequireBuiltin(
       list.push(source)
       groups.set(directory, list)
     }
+    const stubInclude = join(staging, 'include')
+    mkdirSync(stubInclude, { recursive: true })
+    // native_types.cc includes <node_version.h> unconditionally, though NARB_BACKEND=1 (N-API) does not read any macro from it.
+    writeFileSync(join(stubInclude, 'node_version.h'), '#pragma once\n')
     const commonCompileFlags = [
       '/nologo', '/c', '/O2', '/EHsc', '/MD', '/std:c++17',
       `/I${join(headers, 'include')}`,
       `/I${nodeAddonApiRoot}`,
+      `/I${stubInclude}`,
       '/DNAPI_VERSION=9',
       '/DNODE_ADDON_API_DISABLE_CPP_EXCEPTIONS',
       '/DNARB_BACKEND=1',
