@@ -1,12 +1,13 @@
-/** Build macOS-12-compatible `node-addon-require-builtin` native addons supporting Electron 43.9.1. */
+/** Build macOS-12 and Windows `node-addon-require-builtin` native addons supporting Electron 43.9.1. */
 
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { x as extractTar } from 'tar'
 import { downloadPrimaryRuntimeAsset } from '../../../scripts/primary-runtime/prepare.ts'
+import { matchingArchitecture, nativeBuildEnvironment } from './native-package-builds.mjs'
 
 const NARB_COMMIT = 'a58d3599a2e551d7d706d1ff796c9fd4bbaff63c'
 const NARB_ARCHIVE_URL = `https://codeload.github.com/deepseek-ai/dsh-node-addon-require-builtin/tar.gz/${NARB_COMMIT}`
@@ -75,6 +76,25 @@ function readMachOMinOS(path: string): string {
   return minos
 }
 
+async function stageRequireBuiltinSources(
+  staging: string,
+  cacheDirectory: string,
+): Promise<{ nativeRoot: string; nodeAddonApiRoot: string }> {
+  const [narbArchive, nodeAddonApiArchive] = await Promise.all([
+    downloadPrimaryRuntimeAsset(NARB_ARCHIVE_URL, NARB_ARCHIVE_SHA256, cacheDirectory),
+    downloadPrimaryRuntimeAsset(NODE_ADDON_API_URL, NODE_ADDON_API_SHA256, cacheDirectory),
+  ])
+  const narbRoot = join(staging, 'narb')
+  const nodeAddonApiRoot = join(staging, 'node-addon-api')
+  mkdirSync(narbRoot, { recursive: true })
+  mkdirSync(nodeAddonApiRoot, { recursive: true })
+  await extractTar({ file: narbArchive, cwd: narbRoot, strip: 1 })
+  await extractTar({ file: nodeAddonApiArchive, cwd: nodeAddonApiRoot, strip: 1 })
+  const nativeRoot = join(narbRoot, 'packages', 'native')
+  patchElectronProfiles(join(nativeRoot, 'src', 'runtime_context', 'runtime_profile.cc'))
+  return { nativeRoot, nodeAddonApiRoot }
+}
+
 /**
  * Compile `node-addon-require-builtin` from pinned upstream sources with `-mmacosx-version-min=12.0`
  * and Electron 43.9.1 fingerprint support, replacing the upstream macOS-15-only prebuilt binary.
@@ -107,20 +127,9 @@ export async function buildMacOSRequireBuiltin(
   const nodeApiHeaders = join(dirname(createRequire(import.meta.url).resolve('node-api-headers/package.json')), 'include')
   const nodeInclude = resolve(dirname(process.execPath), '..', 'include', 'node')
   const includeFlags = [`-I${nodeApiHeaders}`, ...(existsSync(nodeInclude) ? [`-I${nodeInclude}`] : [])]
-  const [narbArchive, nodeAddonApiArchive] = await Promise.all([
-    downloadPrimaryRuntimeAsset(NARB_ARCHIVE_URL, NARB_ARCHIVE_SHA256, cacheDirectory),
-    downloadPrimaryRuntimeAsset(NODE_ADDON_API_URL, NODE_ADDON_API_SHA256, cacheDirectory),
-  ])
   const staging = mkdtempSync(join(tmpdir(), 'dsh-narb-build-'))
   try {
-    const narbRoot = join(staging, 'narb')
-    const nodeAddonApiRoot = join(staging, 'node-addon-api')
-    mkdirSync(narbRoot, { recursive: true })
-    mkdirSync(nodeAddonApiRoot, { recursive: true })
-    await extractTar({ file: narbArchive, cwd: narbRoot, strip: 1 })
-    await extractTar({ file: nodeAddonApiArchive, cwd: nodeAddonApiRoot, strip: 1 })
-    const nativeRoot = join(narbRoot, 'packages', 'native')
-    patchElectronProfiles(join(nativeRoot, 'src', 'runtime_context', 'runtime_profile.cc'))
+    const { nativeRoot, nodeAddonApiRoot } = await stageRequireBuiltinSources(staging, cacheDirectory)
     const output = join(staging, `darwin-${arch}-napi-v9.node`)
     const cpu = arch === 'x64' ? 'x86_64' : 'arm64'
     execFileSync('clang++', [
@@ -150,6 +159,105 @@ export async function buildMacOSRequireBuiltin(
     const builtMinOS = readMachOMinOS(output)
     if (builtMinOS !== minimumVersion) {
       throw new Error(`desktop runtime: expected minos ${minimumVersion} for ${output}, found ${builtMinOS}`)
+    }
+    copyFileSync(output, destination)
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Compile `node-addon-require-builtin` from pinned upstream sources on Windows with MSVC and
+ * Electron 43.9.1 fingerprint support, replacing the upstream prebuilt binary.
+ * @param runtimeRoot - Materialized Desktop DSH runtime directory.
+ * @param arch - Target Windows CPU architecture.
+ * @param cacheDirectory - SHA-256 download cache directory.
+ * @returns Resolves once the replacement binary is compiled, architecture-checked, and installed.
+ */
+export async function buildWindowsRequireBuiltin(
+  runtimeRoot: string,
+  arch: 'arm64' | 'x64',
+  cacheDirectory: string,
+): Promise<void> {
+  if (process.platform !== 'win32') return
+  const destination = join(
+    runtimeRoot,
+    'node_modules',
+    `node-addon-require-builtin-win32-${arch}-msvc`,
+    'prebuilt',
+    `win32-${arch}-msvc-napi-v9.node`,
+  )
+  if (!existsSync(destination)) {
+    throw new Error(`desktop runtime: missing prebuilt binary ${destination}`)
+  }
+  const environment = nativeBuildEnvironment(arch)
+  const headers = environment.DSH_NODE_API_HEADERS
+    ?? dirname(createRequire(import.meta.url).resolve('node-api-headers/package.json'))
+  const delayLoadSource = resolve(import.meta.dirname, '..', 'native', 'shared-texture', 'win-delay-load.cc')
+  const staging = mkdtempSync(join(tmpdir(), 'dsh-narb-win-build-'))
+  try {
+    const { nativeRoot, nodeAddonApiRoot } = await stageRequireBuiltinSources(staging, cacheDirectory)
+    const library = join(staging, 'node.lib')
+    execFileSync('lib.exe', [
+      '/nologo',
+      `/def:${join(headers, 'def', 'node_api.def')}`,
+      '/name:node.exe',
+      `/machine:${arch}`,
+      `/out:${library}`,
+    ], { stdio: 'inherit', env: environment, windowsHide: true })
+    // Sources in src/runtime_context and src/runtime_probe share basenames (e.g. helper.cc, platform.cc);
+    // compile each directory group into its own object folder so MSVC does not overwrite outputs.
+    const groups = new Map<string, string[]>()
+    for (const source of NARB_NAPI_SOURCES) {
+      const directory = dirname(source)
+      const list = groups.get(directory) ?? []
+      list.push(source)
+      groups.set(directory, list)
+    }
+    const commonCompileFlags = [
+      '/nologo', '/c', '/O2', '/EHsc', '/MD', '/std:c++17',
+      `/I${join(headers, 'include')}`,
+      `/I${nodeAddonApiRoot}`,
+      '/DNAPI_VERSION=9',
+      '/DNODE_ADDON_API_DISABLE_CPP_EXCEPTIONS',
+      '/DNARB_BACKEND=1',
+      '/DNARB_PRODUCT=1',
+    ]
+    const objectFiles: string[] = []
+    for (const [directory, sources] of groups) {
+      const objDir = join(staging, 'obj', directory.replaceAll('/', '-'))
+      mkdirSync(objDir, { recursive: true })
+      execFileSync('cl.exe', [
+        ...commonCompileFlags,
+        `/Fo${objDir}\\`,
+        ...sources.map(source => join(nativeRoot, source)),
+      ], { stdio: 'inherit', env: environment, windowsHide: true })
+      for (const source of sources) {
+        objectFiles.push(join(objDir, `${basename(source, '.cc')}.obj`))
+      }
+    }
+    const delayObjDir = join(staging, 'obj', 'delay')
+    mkdirSync(delayObjDir, { recursive: true })
+    execFileSync('cl.exe', [
+      '/nologo', '/c', '/O2', '/EHsc', '/MD', '/std:c++17',
+      `/Fo${delayObjDir}\\`,
+      delayLoadSource,
+    ], { stdio: 'inherit', env: environment, windowsHide: true })
+    objectFiles.push(join(delayObjDir, 'win-delay-load.obj'))
+
+    const output = join(staging, `win32-${arch}-msvc-napi-v9.node`)
+    execFileSync('cl.exe', [
+      '/nologo', '/LD', '/MD',
+      ...objectFiles,
+      '/link',
+      '/DELAYLOAD:node.exe',
+      'delayimp.lib',
+      library,
+      `/IMPLIB:${join(staging, 'require_builtin.lib')}`,
+      `/OUT:${output}`,
+    ], { stdio: 'inherit', env: environment, windowsHide: true })
+    if (!matchingArchitecture(readFileSync(output), { platform: 'win32', arch })) {
+      throw new Error(`desktop runtime: compiled ${output} does not match win32-${arch}`)
     }
     copyFileSync(output, destination)
   } finally {
