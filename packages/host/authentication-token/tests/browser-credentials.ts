@@ -1,9 +1,14 @@
 /** Mutable credential records used by the token implementation tests. */
-import { CredentialProvider, type CredentialRecord } from '@deepseek-ai/dsh-credentials'
+import { CredentialProvider, credentialKey, type CredentialKey, type CredentialRecord, type CredentialRecordEntry } from '@deepseek-ai/dsh-credentials'
 import { Context } from '@deepseek-ai/cordis'
 import { onTestFinished } from 'vitest'
 
+const signingKey = credentialKey('client-connection', 'browser-session')
+const mobileKey = credentialKey('client-connection', 'mobile-pairings')
+
 export class RecordCredentials extends CredentialProvider {
+  private readonly records = new Map<CredentialKey, CredentialRecord>()
+  private writes = Promise.resolve()
   constructor() {
     const ctx = new Context()
     super(ctx)
@@ -15,35 +20,56 @@ export class RecordCredentials extends CredentialProvider {
   override set(): never { throw new Error('Reference writes are outside this fixture') }
   override unset(): never { throw new Error('Reference removal is outside this fixture') }
   override describeRecord(): never { throw new Error('Record description is outside this fixture') }
-  override listRecords(): never { throw new Error('Record enumeration is outside this fixture') }
-  record: CredentialRecord | undefined
-  mobileRecord: CredentialRecord | undefined
+  override listRecords(): Promise<CredentialRecordEntry[]> {
+    return Promise.resolve(Array.from(this.records, ([key, record]) => ({ key, kind: record.kind })))
+  }
+
+  get record(): CredentialRecord | undefined { return this.records.get(signingKey) }
+  set record(value: CredentialRecord | undefined) {
+    if (value) this.records.set(signingKey, value)
+    else this.records.delete(signingKey)
+  }
+
+  get mobileRecord(): CredentialRecord | undefined { return this.records.get(mobileKey) }
+  set mobileRecord(value: CredentialRecord | undefined) {
+    if (value) this.records.set(mobileKey, value)
+    else this.records.delete(mobileKey)
+  }
   discardWrites = false
+  nextWriteError?: Error
   reads = 0
   modifies = 0
 
-  override readRecord(key?: unknown): Promise<CredentialRecord | undefined> {
+  override readRecord(key: CredentialKey): Promise<CredentialRecord | undefined> {
     this.reads += 1
-    return Promise.resolve(String(key).endsWith('/mobile-pairings') ? this.mobileRecord : this.record)
+    return Promise.resolve(this.records.get(key))
   }
 
-  override async modifyRecord(
-    key: unknown,
+  override modifyRecord(
+    key: CredentialKey,
     mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>,
   ): Promise<CredentialRecord | undefined> {
     this.modifies += 1
-    const mobile = String(key).endsWith('/mobile-pairings')
-    const next = await mutate(mobile ? this.mobileRecord : this.record)
-    if (this.discardWrites) return undefined
-    if (next !== undefined) {
-      if (mobile) this.mobileRecord = next
-      else this.record = next
-    }
-    return mobile ? this.mobileRecord : this.record
+    const saved = this.writes.then(async () => {
+      const current = this.records.get(key)
+      const next = await mutate(current)
+      if (next === undefined) return current
+      if (this.discardWrites) return undefined
+      if (this.nextWriteError) {
+        const error = this.nextWriteError
+        delete this.nextWriteError
+        throw error
+      }
+      this.records.set(key, next)
+      this.notifyRecordUpdated(key)
+      return next
+    })
+    this.writes = saved.then(() => {}, () => {})
+    return saved
   }
 
-  override deleteRecord(): Promise<void> {
-    this.record = undefined
-    return Promise.resolve()
+  override async deleteRecord(key = signingKey): Promise<void> {
+    await this.writes
+    if (this.records.delete(key)) this.notifyRecordUpdated(key)
   }
 }
