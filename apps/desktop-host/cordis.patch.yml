@@ -3,8 +3,8 @@
       name: '@deepseek-ai/dsh-remote-config'
       disabled: false
 # Tapgo Desktop runs the native Cua Driver provider. Keep the Web bundle's
-# upstream ui-cua runtime rows off by default so only one computerUse registry
-# loads; a user profile patch can still enable them after the bundle layers.
+# upstream ui-cua runtime rows off so only one computerUse registry loads.
+# Enabling ui-cua requires disabling the Tapgo computer-use rows first.
 - id: ui-cua
   config:
     enabled: false

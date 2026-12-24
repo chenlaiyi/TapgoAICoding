@@ -5,7 +5,7 @@
 ## 上游 0.3.0-rc.5
 
 - 优化 pwsh 工具参数兼容性，执行时支持省略 `description` 参数直接运行命令，并改进前台命令超时转入后台时的状态显示。
-- 保留 Tapgo 手机配对、局域网/中继接入、Live Activity、Next Prompts、DeepSeek API Key 余额查询与原生 Cua Driver 电脑控制。上游新增的首次使用提示、30 秒审批超时与 CUA 投屏虚拟指针属于 `ui-cua` / `cua-macos` 路径；Tapgo Desktop 为使用自研 `cua-driver-native` 提供者而默认关闭上游 `ui-cua`，仍可通过用户 profile patch 显式开启。
+- 保留 Tapgo 手机配对、局域网/中继接入、Live Activity、Next Prompts、DeepSeek API Key 余额查询与原生 Cua Driver 电脑控制。上游新增的首次使用提示、30 秒审批超时与 CUA 投屏虚拟指针属于 `ui-cua` / `cua-macos` 路径；Tapgo Desktop 为使用自研 `cua-driver-native` 提供者而默认关闭上游 `ui-cua`。如需启用上游提供者，须同时停用 Tapgo 的 `computer-use` 与 `computer-use-cua-driver-native` 行，避免重复注册 `computerUse`。
 
 ## 上游 0.3.0-rc.4
 
