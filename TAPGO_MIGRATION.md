@@ -1,6 +1,31 @@
 # 点点够终端 Desktop 升级记录
 
-本项目最初以 DeepSeek Harness `0.1.7-rc.2` 源码取代旧版 SwiftUI 与 Codex app-server 实现，现已将源码更新至上游预览版 `0.2.3-alpha.4`（[发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.4)）。应用沿用 `com.tapgo.aicoding`，公开版本及安装包以 [GitHub Releases](https://github.com/chenlaiyi/TapgoAICoding/releases) 为准；旧版源码保留在 Git 标签 `v0.5.319`。
+本项目最初以 DeepSeek Harness `0.1.7-rc.2` 源码取代旧版 SwiftUI 与 Codex app-server 实现，现已将源码更新至上游 `0.3.0-rc.5`（[发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.5)）。应用沿用 `com.tapgo.aicoding`，公开版本及安装包以 [GitHub Releases](https://github.com/chenlaiyi/TapgoAICoding/releases) 为准；旧版源码保留在 Git 标签 `v0.5.319`。
+
+## 上游 0.3.0-rc.5
+
+- 优化 pwsh 工具参数兼容性，执行时支持省略 `description` 参数直接运行命令，并改进前台命令超时转入后台时的状态显示。
+- 保留 Tapgo 手机配对、局域网/中继接入、Live Activity、Next Prompts、DeepSeek API Key 余额查询与 Computer Use 增强（投屏虚拟指针、剪贴板、媒体键、等待与批量操作、辅助程序重启）；新建会话首次选择应用时显示首次使用提示，应用与系统输入审批在挂载 `ui-cua` 的配置中默认 30 秒超时，可在 Cordis 配置中调整或关闭。
+
+## 上游 0.3.0-rc.4
+
+- 优化 Bash 工具参数兼容性，执行时支持省略 `description` 参数直接运行命令。
+
+## 上游 0.3.0-rc.3
+
+- 默认启用自动电脑操作（CUA）插件，并优化智能体与用户引导提醒；CUA 投屏预览新增虚拟指针，显示操作移动轨迹和点击位置。
+- 修复聊天模式在启用插件时额外带入非预期工具的问题，以及 macOS CUA 窗口截图可能选中虚拟指针或流光提示面板的问题。
+- 修复 Windows 上 CUA 在操作失败或取消时未完整释放已按下按键和鼠标按钮、将 UWP 临时窗口当作可操作窗口及缩放截图误报尺寸失败的问题。
+
+## 上游 0.3.0-rc.2
+
+- Computer Use 可在插件页的「内置插件配置」中开启，并提供可通过 `dsh --profile cua-mcp` 直接启动的 cua-mcp 官方模板。
+- 修复旧版 profile 中弃用的 `agents` 配置导致的启动失败，以及会话面板展开行为可能非预期的问题。
+
+## 上游 0.3.0-rc.1
+
+- 新增代码审阅页面、MCP 与 CLI 连接器（Linear、Notion、腾讯文档、飞书、企业微信、腾讯会议和钉钉）、Web 远程连接设置、会话状态面板、会话已读/未读、DeepSeek 对话导入与聊天模式、插件市场 Git 仓库来源、云端语音输入与朗读、会话续跑、时间线、侧栏对话与 IM 即时通讯插件。
+- 改进会话与文件引用、侧栏文件目录树、工作树与本地变更、子智能体体验、PTC 展示、插件管理、通用与模型设置，以及首页、会话加载、流式输出、长会话滚动等整体性能。
 
 ## 上游 0.2.3-alpha.4
 
