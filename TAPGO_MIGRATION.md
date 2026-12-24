@@ -5,7 +5,7 @@
 ## 上游 0.3.0-rc.5
 
 - 优化 pwsh 工具参数兼容性，执行时支持省略 `description` 参数直接运行命令，并改进前台命令超时转入后台时的状态显示。
-- 保留 Tapgo 手机配对、局域网/中继接入、Live Activity、Next Prompts、DeepSeek API Key 余额查询与 Computer Use 增强（投屏虚拟指针、剪贴板、媒体键、等待与批量操作、辅助程序重启）；新建会话首次选择应用时显示首次使用提示，应用与系统输入审批在挂载 `ui-cua` 的配置中默认 30 秒超时，可在 Cordis 配置中调整或关闭。
+- 保留 Tapgo 手机配对、局域网/中继接入、Live Activity、Next Prompts、DeepSeek API Key 余额查询与原生 Cua Driver 电脑控制。上游新增的首次使用提示、30 秒审批超时与 CUA 投屏虚拟指针属于 `ui-cua` / `cua-macos` 路径；Tapgo Desktop 为使用自研 `cua-driver-native` 提供者而默认关闭上游 `ui-cua`，仍可通过用户 profile patch 显式开启。
 
 ## 上游 0.3.0-rc.4
 
@@ -13,7 +13,7 @@
 
 ## 上游 0.3.0-rc.3
 
-- 默认启用自动电脑操作（CUA）插件，并优化智能体与用户引导提醒；CUA 投屏预览新增虚拟指针，显示操作移动轨迹和点击位置。
+- 上游默认启用自动电脑操作（CUA）插件，并优化智能体与用户引导提醒；CUA 投屏预览新增虚拟指针，显示操作移动轨迹和点击位置。Tapgo Desktop 保持上游 `ui-cua` 默认关闭，继续使用自研 `cua-driver-native` 提供者。
 - 修复聊天模式在启用插件时额外带入非预期工具的问题，以及 macOS CUA 窗口截图可能选中虚拟指针或流光提示面板的问题。
 - 修复 Windows 上 CUA 在操作失败或取消时未完整释放已按下按键和鼠标按钮、将 UWP 临时窗口当作可操作窗口及缩放截图误报尺寸失败的问题。
 

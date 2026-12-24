@@ -29,6 +29,10 @@ it('retains one shared resource consumer in the Desktop Web profile', async () =
     expect(rows.find(row => row.id === 'computer-use-cua-driver-native')).toMatchObject({
       name: '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native',
     })
+    expect(rows.find(row => row.id === 'ui-cua')).toMatchObject({
+      name: '@deepseek-ai/dsh-cua',
+      config: { enabled: false },
+    })
     expect(rows.find(row => row.id === 'webserver')).toMatchObject({ name: '@deepseek-ai/dsh-host-webserver' })
     expect(rows.find(row => row.id === 'webserver')?.disabled).not.toBe(true)
     expect(warnings).toEqual([])
